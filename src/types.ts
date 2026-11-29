@@ -180,6 +180,8 @@ export interface ChatShoppingListItem {
   reason: string;
 }
 
+export type ChatMode = 'fast' | 'deep-think' | 'chef-recipe' | 'budget-planner';
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -191,6 +193,11 @@ export interface ChatMessage {
   placedOrder?: Order;
   paymentLink?: PaymentLinkInfo;
   liveLocation?: LiveLocation;
+  reasoningSummary?: string;
+  followUpSuggestions?: string[];
+  imagePreview?: string;
+  feedback?: 'up' | 'down';
+  chatMode?: ChatMode;
   isError?: boolean;
   timestamp: string;
 }

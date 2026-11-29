@@ -14,10 +14,20 @@ import {
 } from 'firebase/firestore';
 import {
   ConfirmationResult,
+  createUserWithEmailAndPassword,
+  getMultiFactorResolver,
   GoogleAuthProvider,
   linkWithPhoneNumber,
   linkWithPopup,
+  multiFactor,
+  MultiFactorError,
+  MultiFactorResolver,
+  PhoneAuthProvider,
+  PhoneMultiFactorGenerator,
+  PhoneMultiFactorInfo,
   RecaptchaVerifier,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
   signOut as firebaseSignOut,
@@ -44,6 +54,12 @@ import {
 } from '../types';
 import { DEFAULT_LANGUAGE, isValidLanguageCode, LanguageCode } from '../utils/i18n';
 import { FLAGSHIP_PRODUCTS } from '../data/seedCatalog';
+import {
+  extractMfaFactorSummaries,
+  isMultiFactorRequiredError,
+  MfaFactorSummary,
+  normalizeMfaDisplayName,
+} from '../utils/phoneAuth';
 
 let activeRecaptchaVerifier: RecaptchaVerifier | null = null;
 
@@ -96,6 +112,30 @@ export async function switchGoogleAccount(): Promise<User> {
   return result.user;
 }
 
+export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
+  const result = await signInWithEmailAndPassword(auth, email, password);
+  await ensureUserProfile(result.user);
+  return result.user;
+}
+
+export async function signUpWithEmailPassword(email: string, password: string): Promise<User> {
+  const result = await createUserWithEmailAndPassword(auth, email, password);
+  try {
+    await sendEmailVerification(result.user);
+  } catch {
+    // Non-fatal if rate-limited; user can trigger resend from Account Security
+  }
+  await ensureUserProfile(result.user);
+  return result.user;
+}
+
+export async function resendCurrentUserVerificationEmail(): Promise<void> {
+  if (!auth.currentUser) {
+    throw new Error('Sign in first to send an email verification link.');
+  }
+  await sendEmailVerification(auth.currentUser);
+}
+
 export async function startPhoneOtpSignIn(
   phoneE164: string,
   recaptchaContainerId: string
@@ -140,6 +180,140 @@ export async function linkGoogleToCurrentUser(): Promise<User> {
     throw new Error('Sign in with your phone number first to link a Gmail account.');
   }
   const result = await linkWithPopup(auth.currentUser, googleProvider);
+  await ensureUserProfile(result.user);
+  return result.user;
+}
+
+/**
+ * Returns the current signed-in user's enrolled Firebase Multi-Factor Authentication factors.
+ */
+export function getEnrolledMfaFactors(user: User | null): MfaFactorSummary[] {
+  if (!user) return [];
+  try {
+    const enrolled = multiFactor(user).enrolledFactors as Array<
+      PhoneMultiFactorInfo & { phoneNumber?: string }
+    >;
+    return extractMfaFactorSummaries(enrolled);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Step 1 of Firebase SMS MFA Enrollment:
+ * Gets a MultiFactorSession and sends an SMS verification code to the user's second-factor phone.
+ */
+export async function startSmsMfaEnrollment(
+  phoneE164: string,
+  recaptchaContainerId: string
+): Promise<string> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Sign in first before enrolling 2-Step SMS Verification.');
+  }
+  const session = await multiFactor(currentUser).getSession();
+  const verifier = getOrCreateRecaptchaVerifier(recaptchaContainerId);
+  const phoneAuthProvider = new PhoneAuthProvider(auth);
+  try {
+    return await phoneAuthProvider.verifyPhoneNumber(
+      { phoneNumber: phoneE164, session },
+      verifier
+    );
+  } catch (err) {
+    clearRecaptchaVerifier();
+    throw err;
+  }
+}
+
+/**
+ * Step 2 of Firebase SMS MFA Enrollment:
+ * Builds PhoneAuthCredential -> PhoneMultiFactorGenerator.assertion -> multiFactor(user).enroll().
+ */
+export async function completeSmsMfaEnrollment(
+  verificationId: string,
+  otpCode: string,
+  displayName: string
+): Promise<User> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Sign in first before completing 2-Step SMS Verification.');
+  }
+  const cred = PhoneAuthProvider.credential(verificationId, otpCode);
+  const assertion = PhoneMultiFactorGenerator.assertion(cred);
+  await multiFactor(currentUser).enroll(assertion, normalizeMfaDisplayName(displayName));
+  clearRecaptchaVerifier();
+  await currentUser.reload();
+  return auth.currentUser || currentUser;
+}
+
+/**
+ * Removes an enrolled SMS second factor by its factor UID.
+ */
+export async function unenrollSmsMfaFactor(factorUid: string): Promise<User> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Sign in first to manage enrolled 2-Step Verification devices.');
+  }
+  const target = multiFactor(currentUser).enrolledFactors.find((f) => f.uid === factorUid);
+  if (!target) {
+    throw new Error('Selected 2-Step Verification factor was not found.');
+  }
+  await multiFactor(currentUser).unenroll(target);
+  await currentUser.reload();
+  return auth.currentUser || currentUser;
+}
+
+/**
+ * Converts a Firebase auth/multi-factor-auth-required error into a MultiFactorResolver.
+ */
+export function extractMultiFactorResolver(error: unknown): MultiFactorResolver | null {
+  if (!isMultiFactorRequiredError(error)) return null;
+  try {
+    return getMultiFactorResolver(auth, error as MultiFactorError);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Step 1 of Firebase SMS MFA Sign-In Challenge:
+ * Sends the SMS verification code to the chosen enrolled MultiFactorInfo hint.
+ */
+export async function sendSmsMfaChallengeCode(
+  resolver: MultiFactorResolver,
+  hintIndex: number,
+  recaptchaContainerId: string
+): Promise<string> {
+  const selectedHint = resolver.hints[hintIndex] || resolver.hints[0];
+  if (!selectedHint) {
+    throw new Error('No enrolled second-factor phone number was found for this account.');
+  }
+  const verifier = getOrCreateRecaptchaVerifier(recaptchaContainerId);
+  const phoneAuthProvider = new PhoneAuthProvider(auth);
+  try {
+    return await phoneAuthProvider.verifyPhoneNumber(
+      { multiFactorHint: selectedHint, session: resolver.session },
+      verifier
+    );
+  } catch (err) {
+    clearRecaptchaVerifier();
+    throw err;
+  }
+}
+
+/**
+ * Step 2 of Firebase SMS MFA Sign-In Challenge:
+ * Resolves sign-in with PhoneAuthProvider.credential + PhoneMultiFactorGenerator.assertion.
+ */
+export async function resolveSmsMfaSignIn(
+  resolver: MultiFactorResolver,
+  verificationId: string,
+  otpCode: string
+): Promise<User> {
+  const cred = PhoneAuthProvider.credential(verificationId, otpCode);
+  const assertion = PhoneMultiFactorGenerator.assertion(cred);
+  const result = await resolver.resolveSignIn(assertion);
+  clearRecaptchaVerifier();
   await ensureUserProfile(result.user);
   return result.user;
 }

@@ -39,6 +39,40 @@ function extractJsonText(raw: string): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+const FALLBACK_TEXT_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-4-neon'] as const;
+
+function isQuotaExceededError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota exceeded');
+}
+
+function isTransientUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  );
+}
+
+function formatGeminiUpstreamError(err: unknown, fallbackMessage: string): string {
+  if (isQuotaExceededError(err)) {
+    return 'Daily free-tier AI request limit reached for now. Please try again shortly or upgrade your Gemini API quota.';
+  }
+  if (isTransientUnavailableError(err)) {
+    return 'The AI assistant is temporarily busy due to high demand. Please try again in a few seconds.';
+  }
+  const raw = err instanceof Error ? err.message.trim() : fallbackMessage;
+  if (!raw || raw.startsWith('{') || raw.length > 260) {
+    return fallbackMessage;
+  }
+  return raw;
+}
+
 async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -51,11 +85,31 @@ async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Pro
         msg.includes('API_KEY_INVALID') ||
         msg.includes('PERMISSION_DENIED') ||
         msg.includes('NOT_FOUND') ||
-        msg.includes('400');
+        msg.includes('400') ||
+        isQuotaExceededError(err);
       if (isPermanent || attempt === maxRetries) {
         throw err;
       }
       await new Promise((resolve) => setTimeout(resolve, 450 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
+async function callGeminiAcrossModels<T>(
+  models: readonly string[],
+  fn: (model: string) => Promise<T>
+): Promise<T> {
+  let lastError: unknown;
+  for (let idx = 0; idx < models.length; idx += 1) {
+    try {
+      return await callGeminiWithRetry(() => fn(models[idx]), 1);
+    } catch (err) {
+      lastError = err;
+      const canFallback = isQuotaExceededError(err) || isTransientUnavailableError(err);
+      if (!canFallback || idx === models.length - 1) {
+        throw err;
+      }
     }
   }
   throw lastError;
@@ -358,7 +412,7 @@ async function createApp() {
     }
 
     const messages: ChatMessageInput[] = Array.isArray(req.body?.messages)
-      ? req.body.messages.slice(-12)
+      ? req.body.messages.slice(-14)
       : [];
     const catalog: CatalogSummaryItem[] = Array.isArray(req.body?.catalog) ? req.body.catalog.slice(0, 60) : [];
     const cartSummary = typeof req.body?.cartSummary === 'string' ? req.body.cartSummary : 'Empty cart';
@@ -370,6 +424,34 @@ async function createApp() {
       typeof req.body?.languageName === 'string' && req.body.languageName.trim()
         ? req.body.languageName.trim().slice(0, 60)
         : 'English';
+    const allowedModes = ['fast', 'deep-think', 'chef-recipe', 'budget-planner'] as const;
+    const chatMode =
+      typeof req.body?.chatMode === 'string' && (allowedModes as readonly string[]).includes(req.body.chatMode)
+        ? (req.body.chatMode as (typeof allowedModes)[number])
+        : 'fast';
+    const customInstructions =
+      typeof req.body?.customInstructions === 'string' && req.body.customInstructions.trim()
+        ? req.body.customInstructions.trim().slice(0, 400)
+        : '';
+
+    const rawImage = req.body?.attachedImage;
+    let imagePart: { inlineData: { mimeType: string; data: string } } | null = null;
+    if (
+      rawImage &&
+      typeof rawImage === 'object' &&
+      typeof rawImage.mimeType === 'string' &&
+      ['image/jpeg', 'image/png', 'image/webp'].includes(rawImage.mimeType) &&
+      typeof rawImage.data === 'string' &&
+      rawImage.data.length > 0 &&
+      rawImage.data.length <= 7_000_000
+    ) {
+      imagePart = {
+        inlineData: {
+          mimeType: rawImage.mimeType,
+          data: rawImage.data,
+        },
+      };
+    }
 
     if (messages.length === 0) {
       return res.status(400).json({ error: 'Chat message history cannot be empty.' });
@@ -383,7 +465,7 @@ async function createApp() {
       .join('\n');
 
     const transcriptText = messages
-      .map((m) => `${m.role === 'user' ? 'Customer' : 'VOICE DOST JARVIS'}: ${String(m.text).slice(0, 600)}`)
+      .map((m) => `${m.role === 'user' ? 'Customer' : 'VOICE DOST AI'}: ${String(m.text).slice(0, 900)}`)
       .join('\n');
 
     const appStateSummary =
@@ -391,40 +473,75 @@ async function createApp() {
         ? req.body.appStateSummary.trim().slice(0, 300)
         : 'page=shop | category=All | offersOnly=false | sort=featured';
 
+    const modeDirective =
+      chatMode === 'deep-think'
+        ? 'MODE: DEEP THINK — Reason thoroughly across nutrition, Indian ₹ value, cooking time, and store offers. Format reply cleanly with Markdown headings (###), bullet points, or a Markdown comparison table when helpful, and write a concise 2-sentence reasoningSummary explaining your logic.'
+        : chatMode === 'chef-recipe'
+          ? 'MODE: CHEF & RECIPES — Provide structured Indian/global recipe steps using Markdown headings (###), numbered steps, and match all needed ingredients to exact Store Catalog items in shoppingListItems so the user can add them in 1 click.'
+          : chatMode === 'budget-planner'
+            ? 'MODE: BUDGET PLANNER (₹ INR) — Optimize strictly for Indian Rupee savings, show a crisp Markdown cost breakdown table (Item | Qty | Price ₹), and maximize MRP savings within the user budget.'
+            : 'MODE: INSTANT — Give crisp, helpful ChatGPT-style answers formatted with Markdown (**bold**, bullets, or tables when comparing items) and execute requested store actions immediately.';
+
+    const promptText =
+      `Preferred response language: ${languageName}\n` +
+      `${modeDirective}\n` +
+      (customInstructions ? `Customer Custom Instructions (ALWAYS honor these preferences): ${customInstructions}\n` : '') +
+      `Current App State: ${appStateSummary}\n` +
+      `Store Catalog (Indian brands & prices strictly in ₹ INR):\n${catalogText}\n\n` +
+      `Customer Current Cart: ${cartSummary}\n` +
+      `Customer Live GPS Location: ${liveLocationSummary}\n\n` +
+      (imagePart ? `Customer attached an image (inspect ingredients, labels, fridge contents, or handwritten grocery list carefully and match to Store Catalog).\n\n` : '') +
+      `Conversation:\n${transcriptText}\n\n` +
+      `Respond to the latest Customer message with clean Markdown formatting, follow-up suggestions, and any Full-Control AI actions requested.`;
+
     try {
-      const parsed = await callGeminiWithRetry(async () => {
+      const chatModels =
+        chatMode === 'deep-think'
+          ? (['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const)
+          : FALLBACK_TEXT_MODELS;
+      const parsed = await callGeminiAcrossModels(chatModels, async (activeModel) => {
         const response = await ai.models.generateContent({
-          model: MODEL_NAME,
-          contents:
-            `Preferred response language: ${languageName}\n` +
-            `Current App State: ${appStateSummary}\n` +
-            `Store Catalog (Indian brands & prices strictly in ₹ INR):\n${catalogText}\n\n` +
-            `Customer Current Cart: ${cartSummary}\n` +
-            `Customer Live GPS Location: ${liveLocationSummary}\n\n` +
-            `Conversation:\n${transcriptText}\n\n` +
-            `Respond to the latest Customer message and emit any Full-Control AI actions requested.`,
+          model: activeModel,
+          contents: imagePart
+            ? [{ role: 'user', parts: [imagePart, { text: promptText }] }]
+            : promptText,
           config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            ...(activeModel === 'gemini-3.1-flash-lite'
+              ? {}
+              : {
+                  thinkingConfig: {
+                    thinkingLevel: chatMode === 'deep-think' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+                  },
+                }),
             systemInstruction:
-              'You are VOICE DOST JARVIS — a FULL-CONTROL autonomous multilingual AI agent with complete command over the entire Indian grocery app (categories including Ice creams & Soft drinks, search, sort, offers filter, cart, wishlist, navigation, Smart Vision AI hub, language, voice persona, GPS, and autonomous order placement). ' +
-              `Reply in ${languageName} using natural script for that language (including shoppingListTitle and item reasons), while STRICTLY quoting ONLY Indian Rupee (₹ / INR) prices and NEVER using $, USD, EUR, £, or foreign currency. ` +
+              'You are VOICE DOST AI — a ChatGPT-grade conversational assistant AND FULL-CONTROL autonomous multilingual Indian grocery agent with complete command over the entire app (all 11 categories including Ice creams & Soft drinks, search, sort, offers filter, cart, wishlist, navigation, Smart Vision AI hub, language, voice persona, GPS, and autonomous order placement). ' +
+              `Reply in ${languageName} using natural script for that language (including shoppingListTitle, item reasons, and followUpSuggestions), while STRICTLY quoting ONLY Indian Rupee (₹ / INR) prices and NEVER using $, USD, EUR, £, or foreign currency. ` +
+              'Use clean Markdown formatting (**bold**, ### headings, bullet/numbered lists, or Markdown tables for comparisons/budgets) when it improves clarity. ' +
               'Canonical categories: Fruits, Vegetables, Milk and dairy, Ice creams, Soft drinks, Snacks, Beverages, Rice and grains, Bakery products, Household essentials, Personal care (or "All"). ' +
               'ONLY reference exact productId values from the Store Catalog. ' +
-              'FULL CONTROL AI ACTIONS (you can combine multiple actions in one response!): ' +
+              'FULL CONTROL AI ACTIONS (combine multiple actions in one response when helpful): ' +
               '- Cart & Wishlist: ADD_TO_CART, UPDATE_CART_QTY, REMOVE_FROM_CART, CLEAR_CART, TOGGLE_WISHLIST. ' +
               '- Storefront Filters: FILTER_CATEGORY (category), SEARCH (searchQuery), SET_SORT ("featured"|"price-asc"|"price-desc"|"discount"), TOGGLE_OFFERS (onlyOffers), RESET_FILTERS, FIND_CHEAPEST (searchQuery), OPEN_PRODUCT (productId). ' +
               '- Navigation & Hubs: NAVIGATE_PAGE ("shop"|"account"|"admin"), OPEN_CART, CLOSE_CART, OPEN_CHECKOUT, OPEN_SMART_FUTURE (smartTab: "vision"|"autopilot"|"budget"|"nutrition"), OPEN_SHARE_SYNC. ' +
               '- Settings: SET_LANGUAGE ("en"|"hi"|"te"|"ta"|"kn"|"mr"), SET_AI_VOICE ("Kore"|"Fenrir"|"Puck"|"Zephyr"|"Charon"). ' +
               '- Autonomous Ordering: DETECT_LIVE_LOCATION, or ADD_TO_CART + PLACE_ORDER_WITH_PAYMENT_LINK (paymentMethod="UPI"|"Cash on Delivery"|"Online Payment"). ' +
-              '- Recommendations: populate suggestedProductIds (up to 4) or shoppingListTitle + shoppingListItems (2-6 items) when helpful. ' +
-              'Keep reply crisp, helpful, Jarvis-like, and under 110 words.',
+              '- Always include 2-3 short, actionable followUpSuggestions the user can tap next.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
                 reply: {
                   type: Type.STRING,
-                  description: 'Helpful natural language Jarvis-style reply confirming all actions taken.',
+                  description: 'Helpful ChatGPT-style Markdown response confirming all actions taken or answering the user question.',
+                },
+                reasoningSummary: {
+                  type: Type.STRING,
+                  description: 'Optional concise 1-2 sentence reasoning summary (especially for Deep Think, Chef, or Budget modes; empty string if simple).',
+                },
+                followUpSuggestions: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: '2 to 3 short, natural follow-up prompts the user might want to click next.',
                 },
                 suggestedProductIds: {
                   type: Type.ARRAY,
@@ -473,7 +590,15 @@ async function createApp() {
                   },
                 },
               },
-              required: ['reply', 'suggestedProductIds', 'shoppingListTitle', 'shoppingListItems', 'actions'],
+              required: [
+                'reply',
+                'reasoningSummary',
+                'followUpSuggestions',
+                'suggestedProductIds',
+                'shoppingListTitle',
+                'shoppingListItems',
+                'actions',
+              ],
             },
           },
         });
@@ -488,7 +613,7 @@ async function createApp() {
       return res.json(parsed);
     } catch (err) {
       console.error('Chat AI error:', err);
-      const message = err instanceof Error ? err.message : 'Failed to generate AI chat response.';
+      const message = formatGeminiUpstreamError(err, 'Failed to generate AI chat response.');
       return res.status(502).json({ error: message, code: 'AI_UPSTREAM_ERROR' });
     }
   });
@@ -762,6 +887,8 @@ async function createApp() {
     });
     app.use(vite.middlewares);
   } else {
+    const assetsImagesDir = path.resolve(__dirname, 'src', 'assets', 'images');
+    app.use('/src/assets/images', express.static(assetsImagesDir, { maxAge: '7d' }));
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {

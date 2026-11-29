@@ -36,6 +36,26 @@
   }
 }
 
+@keyframes cart-badge-pop {
+  0% {
+    transform: scale(1);
+  }
+  38% {
+    transform: scale(1.26);
+  }
+  70% {
+    transform: scale(0.94);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-cart-badge-pop {
+  animation: cart-badge-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

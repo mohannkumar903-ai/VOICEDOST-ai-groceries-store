@@ -1,23 +1,35 @@
-import { useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { ConfirmationResult } from 'firebase/auth';
 import {
   AlertCircle,
   ArrowLeftRight,
   CheckCircle2,
+  ExternalLink,
   KeyRound,
   Link2,
   Loader2,
+  Lock,
   Mail,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import {
+  buildPhoneInputWithDialCode,
+  COUNTRY_DIAL_CODES,
+  FIREBASE_CONSOLE_AUTH_PROVIDERS_URL,
   formatAuthErrorMessage,
   getLinkedAuthProviders,
+  isFirebasePhoneProviderSetupError,
+  isMultiFactorRequiredError,
+  isOtpComplete,
   normalizePhoneForOtp,
+  OTP_RESEND_COOLDOWN_SECONDS,
+  validateEmailPasswordInput,
   validateOtpCode,
 } from '../utils/phoneAuth';
+import { OtpCodeInput } from './OtpCodeInput';
 
 interface AuthMethodsCardProps {
   userProfile: UserProfile | null;
@@ -26,6 +38,8 @@ interface AuthMethodsCardProps {
   authLoading: boolean;
   onSignInGoogle: () => Promise<void>;
   onSwitchGoogleAccount: () => Promise<void>;
+  onSignInEmailPassword: (email: string, password: string) => Promise<void>;
+  onSignUpEmailPassword: (email: string, password: string) => Promise<void>;
   onStartPhoneOtp: (phoneE164: string, recaptchaContainerId: string) => Promise<ConfirmationResult>;
   onConfirmPhoneOtp: (confirmation: ConfirmationResult, otpCode: string) => Promise<void>;
   onStartLinkPhone: (phoneE164: string, recaptchaContainerId: string) => Promise<ConfirmationResult>;
@@ -33,9 +47,9 @@ interface AuthMethodsCardProps {
   onSignOut: () => Promise<void>;
 }
 
-type AuthTab = 'phone' | 'gmail' | 'both';
+type AuthTab = 'phone' | 'email' | 'gmail' | 'both';
 
-const RECAPTCHA_CONTAINER_ID = 'voicedost-phone-recaptcha';
+const ACCOUNT_RECAPTCHA_CONTAINER_ID = 'voicedost-account-phone-recaptcha';
 
 export function AuthMethodsCard({
   userProfile,
@@ -44,25 +58,47 @@ export function AuthMethodsCard({
   authLoading,
   onSignInGoogle,
   onSwitchGoogleAccount,
+  onSignInEmailPassword,
+  onSignUpEmailPassword,
   onStartPhoneOtp,
   onConfirmPhoneOtp,
   onStartLinkPhone,
   onLinkGoogle,
   onSignOut,
 }: AuthMethodsCardProps) {
-  const [mode, setMode] = useState<AuthTab>('both');
+  const [mode, setMode] = useState<AuthTab>('phone');
+  const [emailAction, setEmailAction] = useState<'signin' | 'signup'>('signin');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [dialCode, setDialCode] = useState('+91');
   const [phoneInput, setPhoneInput] = useState('');
   const [otpInput, setOtpInput] = useState('');
   const [confirmation, setConfirmation] = useState<ConfirmationResult | null>(null);
   const [pendingPhoneDisplay, setPendingPhoneDisplay] = useState('');
-  const [busyAction, setBusyAction] = useState<'google' | 'switch' | 'send-otp' | 'verify-otp' | null>(null);
+  const [pendingPhoneE164, setPendingPhoneE164] = useState('');
+  const [resendTimer, setResendTimer] = useState(0);
+  const [busyAction, setBusyAction] = useState<
+    'google' | 'switch' | 'send-otp' | 'verify-otp' | 'email' | null
+  >(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [showSetupHint, setShowSetupHint] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
 
   const linked = getLinkedAuthProviders(providerIds);
+  const selectedCountry =
+    COUNTRY_DIAL_CODES.find((c) => c.code === dialCode) || COUNTRY_DIAL_CODES[0];
+
+  useEffect(() => {
+    if (resendTimer <= 0) return;
+    const id = window.setInterval(() => {
+      setResendTimer((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [resendTimer]);
 
   const handleSwitchAccount = async () => {
     setErrorMsg('');
+    setShowSetupHint(false);
     setSuccessMsg('');
     setBusyAction('switch');
     try {
@@ -77,6 +113,7 @@ export function AuthMethodsCard({
 
   const handleGoogleAction = async (isLinking: boolean) => {
     setErrorMsg('');
+    setShowSetupHint(false);
     setSuccessMsg('');
     setBusyAction('google');
     try {
@@ -92,42 +129,85 @@ export function AuthMethodsCard({
         );
       }
     } catch (err) {
-      setErrorMsg(formatAuthErrorMessage(err));
+      if (!isMultiFactorRequiredError(err)) {
+        setErrorMsg(formatAuthErrorMessage(err));
+      }
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleSendOtp = async (e: React.FormEvent, isLinking: boolean) => {
+  const handleEmailPasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setShowSetupHint(false);
     setSuccessMsg('');
 
-    const parsed = normalizePhoneForOtp(phoneInput);
-    if (!parsed.valid) {
-      setErrorMsg(parsed.error || 'Enter a valid mobile number.');
+    const check = validateEmailPasswordInput(emailInput, passwordInput, emailAction === 'signup');
+    if (!check.valid) {
+      setErrorMsg(check.error || 'Enter a valid email and password.');
       return;
     }
 
-    setBusyAction('send-otp');
+    setBusyAction('email');
     try {
-      const result = isLinking
-        ? await onStartLinkPhone(parsed.e164, RECAPTCHA_CONTAINER_ID)
-        : await onStartPhoneOtp(parsed.e164, RECAPTCHA_CONTAINER_ID);
-      setConfirmation(result);
-      setPendingPhoneDisplay(parsed.display);
-      setOtpInput('');
-      setSuccessMsg(`6-digit OTP sent to ${parsed.display}. Enter it below to verify.`);
+      if (emailAction === 'signup') {
+        await onSignUpEmailPassword(check.email, check.password);
+        setSuccessMsg('Account created! Check your inbox to verify your email for 2-Step SMS MFA.');
+      } else {
+        await onSignInEmailPassword(check.email, check.password);
+        setSuccessMsg('Signed in with your email and password.');
+      }
+      setPasswordInput('');
     } catch (err) {
-      setErrorMsg(formatAuthErrorMessage(err));
+      if (!isMultiFactorRequiredError(err)) {
+        setErrorMsg(formatAuthErrorMessage(err));
+        setShowSetupHint(isFirebasePhoneProviderSetupError(err));
+      }
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleVerifyOtp = async (e: React.FormEvent, isLinking: boolean) => {
+  const triggerOtpRequest = async (e164: string, display: string, isLinking: boolean) => {
+    setErrorMsg('');
+    setShowSetupHint(false);
+    setSuccessMsg('');
+    setBusyAction('send-otp');
+    try {
+      const result = isLinking
+        ? await onStartLinkPhone(e164, ACCOUNT_RECAPTCHA_CONTAINER_ID)
+        : await onStartPhoneOtp(e164, ACCOUNT_RECAPTCHA_CONTAINER_ID);
+      setConfirmation(result);
+      setPendingPhoneE164(e164);
+      setPendingPhoneDisplay(display);
+      setOtpInput('');
+      setResendTimer(OTP_RESEND_COOLDOWN_SECONDS);
+      setSuccessMsg(`6-digit OTP sent to ${display}. Enter it below to verify.`);
+    } catch (err) {
+      setErrorMsg(formatAuthErrorMessage(err));
+      setShowSetupHint(isFirebasePhoneProviderSetupError(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSendOtp = async (e: FormEvent, isLinking: boolean) => {
+    e.preventDefault();
+    const combined = buildPhoneInputWithDialCode(dialCode, phoneInput);
+    const parsed = normalizePhoneForOtp(combined);
+    if (!parsed.valid) {
+      setErrorMsg(parsed.error || 'Enter a valid mobile number.');
+      setShowSetupHint(false);
+      return;
+    }
+    await triggerOtpRequest(parsed.e164, parsed.display, isLinking);
+  };
+
+  const handleVerifyOtp = async (e: FormEvent, isLinking: boolean) => {
     e.preventDefault();
     setErrorMsg('');
+    setShowSetupHint(false);
     setSuccessMsg('');
 
     if (!confirmation) {
@@ -147,6 +227,7 @@ export function AuthMethodsCard({
       setConfirmation(null);
       setOtpInput('');
       setPhoneInput('');
+      setResendTimer(0);
       setSuccessMsg(
         isLinking
           ? `Phone ${pendingPhoneDisplay} linked! Both Gmail & Phone OTP are now connected.`
@@ -154,6 +235,7 @@ export function AuthMethodsCard({
       );
     } catch (err) {
       setErrorMsg(formatAuthErrorMessage(err));
+      setShowSetupHint(isFirebasePhoneProviderSetupError(err));
     } finally {
       setBusyAction(null);
     }
@@ -167,7 +249,23 @@ export function AuthMethodsCard({
           className="flex flex-col sm:flex-row gap-2.5"
           noValidate
         >
-          <div className="flex-1">
+          <div className="flex-1 flex items-stretch gap-2">
+            <label htmlFor="auth-country-select" className="sr-only">
+              Country code
+            </label>
+            <select
+              id="auth-country-select"
+              aria-label="Country dial code"
+              value={dialCode}
+              onChange={(e) => setDialCode(e.target.value)}
+              className="h-11 px-2.5 rounded-lg border border-neutral-200 bg-[#F7F9F7] text-xs font-bold text-[#111814] focus:outline-none focus:border-[#115E38] cursor-pointer shrink-0"
+            >
+              {COUNTRY_DIAL_CODES.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.flagLabel}
+                </option>
+              ))}
+            </select>
             <label htmlFor="auth-phone-input" className="sr-only">
               Mobile number for OTP
             </label>
@@ -177,8 +275,8 @@ export function AuthMethodsCard({
               type="tel"
               value={phoneInput}
               onChange={(e) => setPhoneInput(e.target.value)}
-              placeholder="+91 98765 43210"
-              className="w-full h-11 px-3.5 rounded-lg border border-neutral-200 bg-white text-sm text-[#111814] focus:outline-none focus:border-[#115E38]"
+              placeholder={selectedCountry.placeholder}
+              className="flex-1 h-11 px-3.5 rounded-lg border border-neutral-200 bg-white text-sm text-[#111814] focus:outline-none focus:border-[#115E38]"
             />
           </div>
           <button
@@ -198,7 +296,7 @@ export function AuthMethodsCard({
       ) : (
         <form
           onSubmit={(e) => void handleVerifyOtp(e, isLinking)}
-          className="space-y-2.5 bg-[#F4FAF6] border border-[#DCEEE3] rounded-xl p-3.5"
+          className="space-y-3 bg-[#F4FAF6] border border-[#DCEEE3] rounded-xl p-4"
           noValidate
         >
           <div className="flex items-center justify-between gap-2 text-xs text-[#0B3D24]">
@@ -210,32 +308,46 @@ export function AuthMethodsCard({
               onClick={() => {
                 setConfirmation(null);
                 setOtpInput('');
+                setResendTimer(0);
               }}
               className="text-[#115E38] font-semibold hover:underline cursor-pointer"
             >
               Change number
             </button>
           </div>
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <label htmlFor="auth-otp-input" className="sr-only">
-              6-digit OTP code
-            </label>
-            <input
-              id="auth-otp-input"
-              data-testid="auth-otp-input"
-              type="text"
-              inputMode="numeric"
-              maxLength={6}
-              value={otpInput}
-              onChange={(e) => setOtpInput(e.target.value)}
-              placeholder="Enter 6-digit OTP"
-              className="flex-1 h-11 px-3.5 rounded-lg border border-neutral-200 bg-white text-sm font-mono tracking-widest text-[#111814] focus:outline-none focus:border-[#115E38]"
-            />
+
+          <OtpCodeInput
+            value={otpInput}
+            onChange={setOtpInput}
+            disabled={busyAction !== null}
+            testIdPrefix="auth-otp-digit"
+            autoFocus
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+            {resendTimer > 0 ? (
+              <span className="text-xs text-[#526058] tabular-nums">
+                Resend OTP in <strong className="text-[#111814]">{resendTimer}s</strong>
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  void triggerOtpRequest(pendingPhoneE164, pendingPhoneDisplay, isLinking)
+                }
+                className="text-xs font-semibold text-[#115E38] hover:underline inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                Resend OTP
+              </button>
+            )}
+
             <button
               type="submit"
               data-testid="auth-verify-otp-btn"
-              disabled={busyAction !== null}
-              className="h-11 px-5 rounded-lg bg-[#115E38] text-white text-sm font-semibold hover:bg-[#0B3D24] disabled:opacity-55 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+              disabled={busyAction !== null || !isOtpComplete(otpInput)}
+              className="h-10 px-5 rounded-lg bg-[#115E38] text-white text-sm font-semibold hover:bg-[#0B3D24] disabled:opacity-55 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
             >
               {busyAction === 'verify-otp' ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -257,7 +369,7 @@ export function AuthMethodsCard({
       className="bg-white border border-neutral-200 rounded-2xl p-5 sm:p-6 space-y-4"
     >
       {/* Invisible reCAPTCHA anchor for Firebase Phone Auth */}
-      <div id={RECAPTCHA_CONTAINER_ID} aria-hidden="true" />
+      <div id={ACCOUNT_RECAPTCHA_CONTAINER_ID} aria-hidden="true" />
 
       {!userProfile ? (
         <>
@@ -265,10 +377,10 @@ export function AuthMethodsCard({
             <div>
               <h2 className="font-display text-base sm:text-lg font-bold text-[#111814] flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-[#115E38]" aria-hidden="true" />
-                Sign In or Change Account (Phone OTP, Gmail, or Both)
+                Sign In with Mobile OTP, Email, or Gmail
               </h2>
               <p className="text-xs text-[#526058] mt-0.5">
-                Choose your preferred sign-in method, switch Gmail accounts, or connect both Gmail and Phone Number OTP.
+                Log in with your Indian mobile OTP, Email &amp; Password (with 2-Step SMS MFA), or Gmail account.
               </p>
             </div>
             <button
@@ -283,15 +395,16 @@ export function AuthMethodsCard({
             </button>
           </div>
 
-          {/* 3-Way Method Selector */}
+          {/* 4-Way Method Selector */}
           <div
             role="tablist"
             aria-label="Login methods"
-            className="grid grid-cols-1 sm:grid-cols-3 gap-2 bg-[#F7F9F7] p-1.5 rounded-xl border border-neutral-200"
+            className="grid grid-cols-2 lg:grid-cols-4 gap-2 bg-[#F7F9F7] p-1.5 rounded-xl border border-neutral-200"
           >
             {(
               [
                 { id: 'phone', label: 'Phone Number OTP', icon: Smartphone },
+                { id: 'email', label: 'Email & Password', icon: Lock },
                 { id: 'gmail', label: 'Gmail Account', icon: Mail },
                 { id: 'both', label: 'Both (Gmail + Phone)', icon: Link2 },
               ] as const
@@ -308,6 +421,7 @@ export function AuthMethodsCard({
                   onClick={() => {
                     setMode(item.id);
                     setErrorMsg('');
+                    setShowSetupHint(false);
                   }}
                   className={`h-10 px-3 rounded-lg text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
                     active
@@ -316,7 +430,7 @@ export function AuthMethodsCard({
                   }`}
                 >
                   <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  {item.label}
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}
@@ -331,6 +445,78 @@ export function AuthMethodsCard({
               </p>
               {renderPhoneOtpForm(false)}
             </div>
+          )}
+
+          {mode === 'email' && (
+            <form
+              onSubmit={(e) => void handleEmailPasswordSubmit(e)}
+              className="space-y-3 pt-1 bg-[#F7F9F7] border border-neutral-200 rounded-xl p-4"
+              noValidate
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-[#526058]">
+                  {emailAction === 'signin'
+                    ? 'Sign in with Email & Password. Enrolled accounts automatically prompt for 2-Step SMS Verification.'
+                    : 'Create an Email & Password account, then verify your email to enroll 2-Step SMS Verification.'}
+                </p>
+                <button
+                  type="button"
+                  data-testid="auth-email-toggle-mode"
+                  onClick={() => {
+                    setEmailAction((m) => (m === 'signin' ? 'signup' : 'signin'));
+                    setErrorMsg('');
+                  }}
+                  className="text-xs font-semibold text-[#115E38] hover:underline cursor-pointer"
+                >
+                  {emailAction === 'signin' ? 'Create Account instead' : 'Sign In instead'}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <div className="sm:col-span-5">
+                  <label htmlFor="auth-email-input" className="sr-only">
+                    Email address
+                  </label>
+                  <input
+                    id="auth-email-input"
+                    data-testid="auth-email-input"
+                    type="email"
+                    autoComplete="email"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full h-11 px-3.5 rounded-lg border border-neutral-200 bg-white text-sm text-[#111814] focus:outline-none focus:border-[#115E38]"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label htmlFor="auth-password-input" className="sr-only">
+                    Password
+                  </label>
+                  <input
+                    id="auth-password-input"
+                    data-testid="auth-password-input"
+                    type="password"
+                    autoComplete={emailAction === 'signup' ? 'new-password' : 'current-password'}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder={emailAction === 'signup' ? 'Create password (6+ chars)' : 'Password'}
+                    className="w-full h-11 px-3.5 rounded-lg border border-neutral-200 bg-white text-sm text-[#111814] focus:outline-none focus:border-[#115E38]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  data-testid="auth-email-submit-btn"
+                  disabled={busyAction !== null || authLoading}
+                  className="sm:col-span-3 h-11 px-4 rounded-lg bg-[#115E38] text-white text-sm font-semibold hover:bg-[#0B3D24] disabled:opacity-55 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                >
+                  {busyAction === 'email' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Lock className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  {emailAction === 'signup' ? 'Create Account' : 'Sign In'}
+                </button>
+              </div>
+            </form>
           )}
 
           {mode === 'gmail' && (
@@ -365,7 +551,20 @@ export function AuthMethodsCard({
               <div className="rounded-xl border border-neutral-200 bg-[#F7F9F7] p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wide text-[#115E38]">
-                    Option A · Gmail Account
+                    Option A · Phone Number OTP
+                  </span>
+                  <Smartphone className="w-4 h-4 text-[#115E38]" aria-hidden="true" />
+                </div>
+                <p className="text-xs text-[#526058]">
+                  Verify with Phone OTP now and link your Gmail account right after sign-in.
+                </p>
+                {renderPhoneOtpForm(false)}
+              </div>
+
+              <div className="rounded-xl border border-neutral-200 bg-[#F7F9F7] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold uppercase tracking-wide text-[#115E38]">
+                    Option B · Gmail Account
                   </span>
                   <Mail className="w-4 h-4 text-[#115E38]" aria-hidden="true" />
                 </div>
@@ -387,19 +586,6 @@ export function AuthMethodsCard({
                   )}
                   Sign In with Gmail
                 </button>
-              </div>
-
-              <div className="rounded-xl border border-neutral-200 bg-[#F7F9F7] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase tracking-wide text-[#115E38]">
-                    Option B · Phone Number OTP
-                  </span>
-                  <Smartphone className="w-4 h-4 text-[#115E38]" aria-hidden="true" />
-                </div>
-                <p className="text-xs text-[#526058]">
-                  Or verify with Phone OTP now and link your Gmail account right after sign-in.
-                </p>
-                {renderPhoneOtpForm(false)}
               </div>
             </div>
           )}
@@ -518,10 +704,28 @@ export function AuthMethodsCard({
         <div
           role="alert"
           data-testid="auth-error-alert"
-          className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 flex items-start gap-2"
+          className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-2"
         >
-          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{errorMsg}</span>
+          <div className="flex items-start gap-2 font-medium">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{errorMsg}</span>
+          </div>
+          {showSetupHint && (
+            <div className="pl-6 pt-1 border-t border-red-200/70 space-y-1 text-[11px] text-red-900">
+              <p>
+                Enable <strong>Phone</strong> sign-in (and optional test phone numbers) in your Firebase project:
+              </p>
+              <a
+                href={FIREBASE_CONSOLE_AUTH_PROVIDERS_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-[#0B3D24] underline"
+              >
+                Open Firebase Phone Auth Settings
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+            </div>
+          )}
         </div>
       )}
     </section>

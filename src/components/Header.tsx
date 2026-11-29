@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, Bike, Check, Globe, Menu, ShoppingBag, Sparkles, X } from 'lucide-react';
+import { Bell, Bike, Check, Globe, Menu, ShoppingBag, Sparkles, Volume2, VolumeX, X } from 'lucide-react';
 import { ActivePage } from '../types';
 import { formatINR } from '../utils/groceryEngine';
 import { getTranslations, LanguageCode, SUPPORTED_LANGUAGES } from '../utils/i18n';
@@ -7,6 +7,11 @@ import {
   countUnreadNotifications,
   OrderStatusNotification,
 } from '../utils/orderNotifications';
+import {
+  CART_BADGE_POP_DURATION_MS,
+  CartBadgeSnapshot,
+  shouldTriggerCartPop,
+} from '../utils/cartBadgeMotion';
 
 interface HeaderProps {
   activePage: ActivePage;
@@ -22,6 +27,10 @@ interface HeaderProps {
   onMarkNotificationRead: (notificationId: string) => void;
   onMarkAllNotificationsRead: () => void;
   onOpenOrderTracking: (notificationId: string) => void;
+  voiceDeliveryAnnouncementsEnabled: boolean;
+  onToggleVoiceDeliveryAnnouncements: (enabled: boolean) => void;
+  onPlayNotificationAnnouncement: (notification: OrderStatusNotification) => void;
+  speakingOrderId: string | null;
 }
 
 export function Header({
@@ -38,13 +47,36 @@ export function Header({
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
   onOpenOrderTracking,
+  voiceDeliveryAnnouncementsEnabled,
+  onToggleVoiceDeliveryAnnouncements,
+  onPlayNotificationAnnouncement,
+  speakingOrderId,
 }: HeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [cartPopTick, setCartPopTick] = useState(0);
+  const [cartBadgePopping, setCartBadgePopping] = useState(false);
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
+  const prevCartRef = useRef<CartBadgeSnapshot | null>(null);
   const t = getTranslations(language);
 
   const unreadCount = countUnreadNotifications(notifications);
+
+  useEffect(() => {
+    const nextSnapshot: CartBadgeSnapshot = { count: cartCount, total: cartTotal };
+    const shouldPop = shouldTriggerCartPop(prevCartRef.current, nextSnapshot);
+    prevCartRef.current = nextSnapshot;
+
+    if (!shouldPop) return;
+
+    setCartPopTick((tick) => tick + 1);
+    setCartBadgePopping(true);
+    const timer = window.setTimeout(() => {
+      setCartBadgePopping(false);
+    }, CART_BADGE_POP_DURATION_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [cartCount, cartTotal]);
 
   useEffect(() => {
     if (!notifOpen) return;
@@ -253,6 +285,53 @@ export function Header({
                   )}
                 </div>
 
+                {/* Optional AI Voice Announcement Opt-in Bar */}
+                <div className="px-4 py-2.5 border-b border-neutral-100 bg-white flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                        voiceDeliveryAnnouncementsEnabled
+                          ? 'bg-[#EBF5EF] text-[#115E38]'
+                          : 'bg-neutral-100 text-[#526058]'
+                      }`}
+                    >
+                      {voiceDeliveryAnnouncementsEnabled ? (
+                        <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#111814] leading-tight">
+                        AI Voice Alerts
+                      </p>
+                      <p className="text-[11px] text-[#526058] truncate">
+                        Speak when Out for Delivery
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={voiceDeliveryAnnouncementsEnabled}
+                    aria-label="Toggle optional AI voice announcements when an order is Out for Delivery"
+                    data-testid="header-voice-announce-toggle"
+                    onClick={() =>
+                      onToggleVoiceDeliveryAnnouncements(!voiceDeliveryAnnouncementsEnabled)
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#115E38] ${
+                      voiceDeliveryAnnouncementsEnabled ? 'bg-[#115E38]' : 'bg-neutral-300'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                        voiceDeliveryAnnouncementsEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 {notifications.length === 0 ? (
                   <div className="px-4 py-7 text-center space-y-2">
                     <div className="w-9 h-9 rounded-lg bg-[#F7F9F7] border border-neutral-200 text-[#526058] mx-auto flex items-center justify-center">
@@ -260,74 +339,93 @@ export function Header({
                     </div>
                     <p className="text-sm font-medium text-[#111814]">No new delivery alerts</p>
                     <p className="text-xs text-[#526058] max-w-xs mx-auto leading-relaxed">
-                      You will see a red badge here whenever an order moves from Processing to Out for Delivery.
+                      You will see an alert here whenever an order transitions to Out for Delivery.
+                      {voiceDeliveryAnnouncementsEnabled
+                        ? ' AI voice announcements are enabled.'
+                        : ' Turn on AI Voice Alerts above to hear live updates.'}
                     </p>
                   </div>
                 ) : (
                   <ul className="divide-y divide-neutral-100 max-h-80 overflow-y-auto">
-                    {notifications.map((notif) => (
-                      <li
-                        key={notif.id}
-                        className={`p-3.5 transition-colors ${
-                          notif.read ? 'bg-white' : 'bg-[#F7FBF8]'
-                        }`}
-                      >
-                        <div className="flex items-start gap-3">
-                          <div className="w-8 h-8 rounded-lg bg-[#EBF5EF] text-[#115E38] flex items-center justify-center shrink-0 mt-0.5">
-                            <Bike className="w-4 h-4" aria-hidden="true" />
-                          </div>
-                          <div className="flex-1 min-w-0 space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <p className="text-xs font-semibold text-[#111814] truncate">
-                                {notif.title}
-                              </p>
-                              {!notif.read && (
-                                <span
-                                  className="w-2 h-2 rounded-full bg-red-600 shrink-0"
-                                  aria-label="Unread alert"
-                                />
-                              )}
+                    {notifications.map((notif) => {
+                      const isSpeakingThis = speakingOrderId === notif.orderId;
+                      return (
+                        <li
+                          key={notif.id}
+                          className={`p-3.5 transition-colors ${
+                            notif.read ? 'bg-white' : 'bg-[#F7FBF8]'
+                          }`}
+                        >
+                          <div className="flex items-start gap-3">
+                            <div className="w-8 h-8 rounded-lg bg-[#EBF5EF] text-[#115E38] flex items-center justify-center shrink-0 mt-0.5">
+                              <Bike className="w-4 h-4" aria-hidden="true" />
                             </div>
-                            <p className="text-xs text-[#526058] leading-snug">
-                              <span className="font-medium text-[#111814]">{notif.fromStatus}</span>
-                              {' -> '}
-                              <span className="font-semibold text-[#115E38]">{notif.toStatus}</span>
-                              {' · '}
-                              <span className="tabular-nums">{formatINR(notif.total)}</span>
-                            </p>
-                            <div className="flex items-center justify-between pt-1.5 gap-2">
-                              <span className="text-[11px] text-[#526058] tabular-nums">
-                                {new Date(notif.timestamp).toLocaleTimeString([], {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })}
-                              </span>
-                              <div className="flex items-center gap-2">
+                            <div className="flex-1 min-w-0 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-xs font-semibold text-[#111814] truncate">
+                                  {notif.title}
+                                </p>
                                 {!notif.read && (
+                                  <span
+                                    className="w-2 h-2 rounded-full bg-red-600 shrink-0"
+                                    aria-label="Unread alert"
+                                  />
+                                )}
+                              </div>
+                              <p className="text-xs text-[#526058] leading-snug">
+                                <span className="font-medium text-[#111814]">{notif.fromStatus}</span>
+                                {' -> '}
+                                <span className="font-semibold text-[#115E38]">{notif.toStatus}</span>
+                                {' · '}
+                                <span className="tabular-nums">{formatINR(notif.total)}</span>
+                              </p>
+                              <div className="flex items-center justify-between pt-1.5 gap-2">
+                                <span className="text-[11px] text-[#526058] tabular-nums">
+                                  {new Date(notif.timestamp).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                                <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => onMarkNotificationRead(notif.id)}
-                                    className="text-[11px] font-medium text-[#526058] hover:text-[#111814] cursor-pointer"
+                                    data-testid={`notif-play-voice-${notif.orderId}`}
+                                    aria-label={`Play AI voice announcement for order ${notif.orderId}`}
+                                    onClick={() => onPlayNotificationAnnouncement(notif)}
+                                    className="px-2 py-1 rounded-md border border-[#BFE3CD] bg-[#EBF5EF] hover:bg-[#DCF0E4] text-[#0B3D24] text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
                                   >
-                                    Dismiss
+                                    <Volume2
+                                      className={`w-3 h-3 text-[#115E38] ${isSpeakingThis ? 'animate-pulse' : ''}`}
+                                      aria-hidden="true"
+                                    />
+                                    {isSpeakingThis ? 'Speaking' : 'AI Voice'}
                                   </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setNotifOpen(false);
-                                    onOpenOrderTracking(notif.id);
-                                  }}
-                                  className="px-2.5 py-1 rounded-md bg-[#115E38] text-white text-[11px] font-semibold hover:bg-[#0B3D24] transition-colors cursor-pointer"
-                                >
-                                  Track Live Delivery
-                                </button>
+                                  {!notif.read && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onMarkNotificationRead(notif.id)}
+                                      className="text-[11px] font-medium text-[#526058] hover:text-[#111814] cursor-pointer px-1"
+                                    >
+                                      Dismiss
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNotifOpen(false);
+                                      onOpenOrderTracking(notif.id);
+                                    }}
+                                    className="px-2.5 py-1 rounded-md bg-[#115E38] text-white text-[11px] font-semibold hover:bg-[#0B3D24] transition-colors cursor-pointer"
+                                  >
+                                    Track Live
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           </div>
-                        </div>
-                      </li>
-                    ))}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
@@ -337,15 +435,30 @@ export function Header({
           <button
             type="button"
             onClick={onOpenCart}
+            data-testid="header-cart-button"
             aria-label={`Open shopping cart with ${cartCount} items`}
             className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-lg bg-[#115E38] text-white text-sm font-medium hover:bg-[#0B3D24] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#115E38]"
           >
             <ShoppingBag className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="tabular-nums">
-              {cartCount > 0
-                ? `${t.nav.cart} (${cartCount}) · ${formatINR(cartTotal)}`
-                : `${t.nav.cart} (0)`}
+            <span>{t.nav.cart}</span>
+            <span
+              key={cartPopTick}
+              data-testid="header-cart-badge"
+              data-popping={cartBadgePopping ? 'true' : 'false'}
+              data-pop-count={cartPopTick}
+              className={`inline-flex items-center justify-center min-w-[1.35rem] h-5 px-1.5 rounded-full text-xs font-bold leading-none tabular-nums ${
+                cartCount > 0
+                  ? 'bg-[#EBF5EF] text-[#0B3D24]'
+                  : 'bg-white/15 text-white'
+              } ${cartPopTick > 0 ? 'animate-cart-badge-pop' : ''}`}
+            >
+              {cartCount}
             </span>
+            {cartCount > 0 && (
+              <span className="tabular-nums text-white/95 font-semibold">
+                · {formatINR(cartTotal)}
+              </span>
+            )}
           </button>
 
           <button

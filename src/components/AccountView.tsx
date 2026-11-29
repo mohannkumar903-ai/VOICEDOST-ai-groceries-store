@@ -1,21 +1,31 @@
 import { useEffect, useState } from 'react';
 import { ConfirmationResult } from 'firebase/auth';
 import {
+  AlertCircle,
   ArrowLeftRight,
   Award,
   Bike,
+  Check,
   CheckCircle2,
+  Clock,
   Cloud,
+  Copy,
   Heart,
+  Link2,
   LogIn,
   LogOut,
   MapPin,
   Package,
   PhoneCall,
   Plus,
+  Share2,
   ShoppingBag,
+  Smartphone,
   Trash2,
   User,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
 import {
   Address,
@@ -28,28 +38,54 @@ import {
 } from '../types';
 import { formatINR, validateAddressInput } from '../utils/groceryEngine';
 import { summarizeLoyalty } from '../utils/loyaltyPoints';
+import { MfaFactorSummary } from '../utils/phoneAuth';
+import {
+  createTemporaryTrackingLink,
+  formatRemainingLinkTime,
+  GeneratedTrackingLink,
+  ParsedTrackingLink,
+  shareOrderTrackingViaBrowser,
+} from '../utils/orderTrackingLink';
 import { AuthMethodsCard } from './AuthMethodsCard';
 import { DostPointsSection } from './DostPointsSection';
 import { LiveDeliveryMapTracker } from './LiveDeliveryMapTracker';
 import { ProductVisual } from './ProductVisual';
+import { SmsMfaEnrollmentCard } from './SmsMfaEnrollmentCard';
 
 interface AccountViewProps {
   userProfile: UserProfile | null;
   authProviderIds: string[];
   verifiedPhoneNumber?: string | null;
+  emailVerified: boolean;
+  enrolledMfaFactors: MfaFactorSummary[];
   authLoading: boolean;
   onSignInGoogle: () => Promise<void>;
+  onOpenPhoneOtpModal: () => void;
   onSwitchGoogleAccount: () => Promise<void>;
+  onSignInEmailPassword: (email: string, password: string) => Promise<void>;
+  onSignUpEmailPassword: (email: string, password: string) => Promise<void>;
   onStartPhoneOtp: (phoneE164: string, recaptchaContainerId: string) => Promise<ConfirmationResult>;
   onConfirmPhoneOtp: (confirmation: ConfirmationResult, otpCode: string) => Promise<void>;
   onStartLinkPhone: (phoneE164: string, recaptchaContainerId: string) => Promise<ConfirmationResult>;
   onLinkGoogle: () => Promise<void>;
+  onStartSmsMfaEnroll: (phoneE164: string, recaptchaContainerId: string) => Promise<string>;
+  onCompleteSmsMfaEnroll: (
+    verificationId: string,
+    otpCode: string,
+    displayName: string
+  ) => Promise<void>;
+  onUnenrollSmsMfaFactor: (factorUid: string) => Promise<void>;
+  onResendVerificationEmail: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onUpdateProfile: (displayName: string, phone: string) => Promise<void>;
   addresses: Address[];
   onSaveAddress: (address: Address, isNew: boolean) => Promise<void>;
   onDeleteAddress: (addressId: string) => Promise<void>;
   orders: Order[];
+  trackedOrderLink: ParsedTrackingLink | null;
+  onActivateTrackingLink: (link: GeneratedTrackingLink) => void;
+  onDismissTrackedOrderLink: () => void;
+  onShareTrackingFeedback?: (message: string) => void;
   onCancelOrder: (orderId: string) => Promise<void>;
   onCallCustomerOrder: (order: Order) => void;
   wishlistIds: string[];
@@ -61,6 +97,11 @@ interface AccountViewProps {
   onRedeemReward: (reward: LoyaltyRewardOption) => Promise<LoyaltyVoucher>;
   onOpenShareAndSync: () => void;
   onGoShop: () => void;
+  voiceDeliveryAnnouncementsEnabled: boolean;
+  onToggleVoiceDeliveryAnnouncements: (enabled: boolean) => void;
+  onPreviewVoiceAnnouncement: () => void;
+  onAnnounceOrder: (order: Order) => void;
+  speakingOrderId: string | null;
 }
 
 const TRACKING_STEPS = ['Placed', 'Processing', 'Packed', 'Out for Delivery', 'Delivered'] as const;
@@ -69,19 +110,32 @@ export function AccountView({
   userProfile,
   authProviderIds,
   verifiedPhoneNumber,
+  emailVerified,
+  enrolledMfaFactors,
   authLoading,
   onSignInGoogle,
+  onOpenPhoneOtpModal,
   onSwitchGoogleAccount,
+  onSignInEmailPassword,
+  onSignUpEmailPassword,
   onStartPhoneOtp,
   onConfirmPhoneOtp,
   onStartLinkPhone,
   onLinkGoogle,
+  onStartSmsMfaEnroll,
+  onCompleteSmsMfaEnroll,
+  onUnenrollSmsMfaFactor,
+  onResendVerificationEmail,
   onSignOut,
   onUpdateProfile,
   addresses,
   onSaveAddress,
   onDeleteAddress,
   orders,
+  trackedOrderLink,
+  onActivateTrackingLink,
+  onDismissTrackedOrderLink,
+  onShareTrackingFeedback,
   onCancelOrder,
   onCallCustomerOrder,
   wishlistIds,
@@ -93,11 +147,20 @@ export function AccountView({
   onRedeemReward,
   onOpenShareAndSync,
   onGoShop,
+  voiceDeliveryAnnouncementsEnabled,
+  onToggleVoiceDeliveryAnnouncements,
+  onPreviewVoiceAnnouncement,
+  onAnnounceOrder,
+  speakingOrderId,
 }: AccountViewProps) {
   const [tab, setTab] = useState<'orders' | 'rewards' | 'wishlist' | 'addresses' | 'profile'>(
     'orders'
   );
   const [authError, setAuthError] = useState('');
+  const [sharedLinksByOrder, setSharedLinksByOrder] = useState<
+    Record<string, { link: GeneratedTrackingLink; statusLabel: string }>
+  >({});
+  const [copiedTrackingOrderId, setCopiedTrackingOrderId] = useState<string | null>(null);
 
   // Profile form
   const [displayName, setDisplayName] = useState(userProfile?.displayName || '');
@@ -120,6 +183,75 @@ export function AccountView({
     setAddrName(userProfile?.displayName || '');
     setAddrPhone(userProfile?.phone || '');
   }, [userProfile]);
+
+  useEffect(() => {
+    if (!trackedOrderLink) return;
+    setTab('orders');
+    if (trackedOrderLink.status === 'active') {
+      const targetId = `order-track-${trackedOrderLink.orderId}`;
+      window.setTimeout(() => {
+        document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    }
+  }, [trackedOrderLink]);
+
+  const handleShareOrderTracking = async (order: Order) => {
+    const origin =
+      typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+    const generated = createTemporaryTrackingLink(origin, order.id);
+
+    const outcome = await shareOrderTrackingViaBrowser({
+      title: `VOICE DOST · Track Order #${order.id}`,
+      text: `Live delivery tracking for VOICE DOST Order #${order.id} (${order.deliveryStatus}). Temporary link valid for 24 hours:`,
+      url: generated.url,
+    });
+
+    const statusLabel =
+      outcome.status === 'shared'
+        ? 'Shared via device share sheet'
+        : outcome.status === 'copied'
+          ? 'Temporary link copied to clipboard'
+          : outcome.status === 'cancelled'
+            ? 'Temporary link ready to copy'
+            : 'Temporary link generated';
+
+    setSharedLinksByOrder((prev) => ({
+      ...prev,
+      [order.id]: { link: generated, statusLabel },
+    }));
+
+    if (outcome.status === 'copied') {
+      setCopiedTrackingOrderId(order.id);
+      window.setTimeout(() => {
+        setCopiedTrackingOrderId((current) => (current === order.id ? null : current));
+      }, 2600);
+    }
+
+    if (outcome.status !== 'cancelled') {
+      onShareTrackingFeedback?.(
+        outcome.status === 'shared'
+          ? `Shared temporary tracking link for Order #${order.id}`
+          : outcome.status === 'copied'
+            ? `Copied 24h tracking deep link for Order #${order.id}`
+            : `Temporary 24h tracking link ready for Order #${order.id}`
+      );
+    }
+  };
+
+  const handleCopyGeneratedTrackingLink = async (orderId: string, url: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setCopiedTrackingOrderId(orderId);
+        onShareTrackingFeedback?.(`Copied temporary tracking link for Order #${orderId}`);
+        window.setTimeout(() => {
+          setCopiedTrackingOrderId((current) => (current === orderId ? null : current));
+        }, 2600);
+      }
+    } catch {
+      onShareTrackingFeedback?.('Select the link above to copy it manually.');
+    }
+  };
 
   const wishlistedProducts = products.filter((p) => wishlistIds.includes(p.id));
   const loyaltySummary = summarizeLoyalty(loyaltyTransactions, loyaltyVouchers);
@@ -234,21 +366,33 @@ export function AccountView({
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              disabled={authLoading}
-              onClick={() => void handleGoogleAuth()}
-              className="h-11 px-6 rounded-lg bg-[#115E38] text-white text-sm font-semibold hover:bg-[#0B3D24] disabled:opacity-50 transition-colors inline-flex items-center gap-2 cursor-pointer"
-            >
-              <LogIn className="w-4 h-4" />
-              {authLoading ? 'Signing in...' : 'Sign In / Sign Up with Google'}
-            </button>
+            <>
+              <button
+                type="button"
+                data-testid="account-open-phone-otp-btn"
+                disabled={authLoading}
+                onClick={onOpenPhoneOtpModal}
+                className="h-11 px-5 rounded-lg bg-[#0B3D24] text-white text-sm font-semibold hover:bg-[#115E38] disabled:opacity-50 transition-colors inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Smartphone className="w-4 h-4 text-[#F5B700]" aria-hidden="true" />
+                Login with Mobile OTP
+              </button>
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={() => void handleGoogleAuth()}
+                className="h-11 px-5 rounded-lg bg-[#115E38] text-white text-sm font-semibold hover:bg-[#0B3D24] disabled:opacity-50 transition-colors inline-flex items-center gap-2 cursor-pointer"
+              >
+                <LogIn className="w-4 h-4" />
+                {authLoading ? 'Signing in...' : 'Sign In with Google'}
+              </button>
+            </>
           )}
           {authError && <p className="w-full text-xs text-red-700">{authError}</p>}
         </div>
       </section>
 
-      {/* Phone Number OTP, Gmail Account, or Both Authentication Card */}
+      {/* Phone Number OTP, Email & Password, Gmail Account, or Both Authentication Card */}
       <AuthMethodsCard
         userProfile={userProfile}
         providerIds={authProviderIds}
@@ -256,11 +400,27 @@ export function AccountView({
         authLoading={authLoading}
         onSignInGoogle={onSignInGoogle}
         onSwitchGoogleAccount={onSwitchGoogleAccount}
+        onSignInEmailPassword={onSignInEmailPassword}
+        onSignUpEmailPassword={onSignUpEmailPassword}
         onStartPhoneOtp={onStartPhoneOtp}
         onConfirmPhoneOtp={onConfirmPhoneOtp}
         onStartLinkPhone={onStartLinkPhone}
         onLinkGoogle={onLinkGoogle}
         onSignOut={onSignOut}
+      />
+
+      {/* Firebase 2-Step SMS Verification (Multi-Factor Authentication) */}
+      <SmsMfaEnrollmentCard
+        isSignedIn={Boolean(userProfile)}
+        emailVerified={emailVerified}
+        hasEmailOrGoogleFirstFactor={
+          authProviderIds.includes('password') || authProviderIds.includes('google.com')
+        }
+        enrolledFactors={enrolledMfaFactors}
+        onStartMfaEnroll={onStartSmsMfaEnroll}
+        onCompleteMfaEnroll={onCompleteSmsMfaEnroll}
+        onUnenrollMfaFactor={onUnenrollSmsMfaFactor}
+        onResendVerificationEmail={onResendVerificationEmail}
       />
 
       {/* Section Tabs */}
@@ -317,6 +477,134 @@ export function AccountView({
       {/* Tab 1: Orders & Live Delivery Tracking */}
       {tab === 'orders' && (
         <section className="space-y-4">
+          {/* Active / Expired / Invalid Temporary Deep-Link Banner */}
+          {trackedOrderLink && (
+            <div
+              role="status"
+              data-testid={
+                trackedOrderLink.status === 'active'
+                  ? 'tracked-order-banner'
+                  : 'tracked-order-expired-banner'
+              }
+              className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                trackedOrderLink.status === 'active'
+                  ? 'bg-[#EBF5EF] border-[#BFE3CD] text-[#0B3D24]'
+                  : 'bg-amber-50 border-amber-200 text-amber-950'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {trackedOrderLink.status === 'active' ? (
+                  <Link2 className="w-4 h-4 text-[#115E38] shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <div className="space-y-0.5 text-xs">
+                  {trackedOrderLink.status === 'active' ? (
+                    <>
+                      <p className="font-bold">
+                        Live Shared Tracking · Order{' '}
+                        <span className="font-mono">#{trackedOrderLink.orderId}</span>
+                      </p>
+                      <p className="text-[#115E38]">
+                        {orders.some((o) => o.id === trackedOrderLink.orderId)
+                          ? `Temporary deep link active · Expires in ${formatRemainingLinkTime(trackedOrderLink.expiresAt)}.`
+                          : 'This order is not in the current session. Sign in to the account that placed it to view live tracking.'}
+                      </p>
+                    </>
+                  ) : trackedOrderLink.status === 'expired' ? (
+                    <>
+                      <p className="font-bold">Temporary tracking link expired</p>
+                      <p>
+                        The shared 24-hour deep link for Order{' '}
+                        <span className="font-mono">#{trackedOrderLink.orderId}</span> has expired.
+                        Generate a fresh link from Order History below.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="font-bold">Invalid tracking deep link</p>
+                      <p>
+                        This tracking link is incomplete or malformed. Ask the sender to share a new
+                        temporary tracking link.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onDismissTrackedOrderLink}
+                className="h-8 px-3 rounded-lg bg-white border border-neutral-200 text-xs font-semibold text-[#111814] hover:border-[#115E38] inline-flex items-center gap-1 self-start sm:self-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                Clear Deep Link
+              </button>
+            </div>
+          )}
+
+          {/* Optional AI Voice Announcement Preference Bar */}
+          <div
+            data-testid="orders-voice-announce-bar"
+            className="rounded-2xl bg-white border border-neutral-200 px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  voiceDeliveryAnnouncementsEnabled
+                    ? 'bg-[#EBF5EF] text-[#115E38]'
+                    : 'bg-neutral-100 text-[#526058]'
+                }`}
+              >
+                {voiceDeliveryAnnouncementsEnabled ? (
+                  <Volume2 className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="w-4 h-4" aria-hidden="true" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-[#111814]">
+                  AI Voice Delivery Announcements
+                </p>
+                <p className="text-xs text-[#526058]">
+                  {voiceDeliveryAnnouncementsEnabled
+                    ? 'On · VOICE DOST AI automatically announces aloud when an order moves to Out for Delivery.'
+                    : 'Off · Optional voice alerts are muted. Enable to hear live AI updates when your rider departs.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0 self-end sm:self-center">
+              <button
+                type="button"
+                data-testid="orders-voice-preview-btn"
+                onClick={onPreviewVoiceAnnouncement}
+                className="h-8 px-3 rounded-lg border border-neutral-200 bg-[#F7F9F7] hover:border-[#115E38] hover:text-[#115E38] text-xs font-semibold text-[#111814] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-[#115E38]" aria-hidden="true" />
+                Preview Voice
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={voiceDeliveryAnnouncementsEnabled}
+                aria-label="Enable optional AI voice announcements when an order is Out for Delivery"
+                data-testid="orders-voice-announce-toggle"
+                onClick={() =>
+                  onToggleVoiceDeliveryAnnouncements(!voiceDeliveryAnnouncementsEnabled)
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#115E38] ${
+                  voiceDeliveryAnnouncementsEnabled ? 'bg-[#115E38]' : 'bg-neutral-300'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                    voiceDeliveryAnnouncementsEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
           {orders.length === 0 ? (
             <div className="bg-[#F7F9F7] border border-neutral-200 rounded-2xl p-10 text-center">
               <p className="font-display text-lg font-semibold text-[#111814] mb-1">
@@ -332,24 +620,44 @@ export function AccountView({
                 order.deliveryStatus as (typeof TRACKING_STEPS)[number]
               );
               const isCancelled = order.deliveryStatus === 'Cancelled';
+              const isHighlighted =
+                trackedOrderLink?.status === 'active' && trackedOrderLink.orderId === order.id;
+              const sharedInfo = sharedLinksByOrder[order.id];
+              const isCopied = copiedTrackingOrderId === order.id;
 
               return (
                 <article
                   key={order.id}
-                  className="bg-white border border-neutral-200 rounded-2xl p-5 sm:p-6 space-y-5"
+                  id={`order-track-${order.id}`}
+                  data-testid={`order-card-${order.id}`}
+                  data-highlighted={isHighlighted ? 'true' : 'false'}
+                  className={`bg-white rounded-2xl p-5 sm:p-6 space-y-5 transition-all ${
+                    isHighlighted
+                      ? 'border-2 border-[#115E38] ring-4 ring-[#115E38]/12 shadow-md'
+                      : 'border border-neutral-200'
+                  }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-neutral-100">
                     <div>
-                      <p className="text-xs text-[#526058] tabular-nums">
-                        Order <span className="font-mono font-semibold text-[#111814]">{order.id}</span> ·{' '}
-                        {new Date(order.createdAt).toLocaleString()}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs text-[#526058] tabular-nums">
+                          Order{' '}
+                          <span className="font-mono font-semibold text-[#111814]">{order.id}</span>{' '}
+                          · {new Date(order.createdAt).toLocaleString()}
+                        </p>
+                        {isHighlighted && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EBF5EF] border border-[#BFE3CD] text-[11px] font-semibold text-[#0B3D24]">
+                            <Link2 className="w-3 h-3 text-[#115E38]" aria-hidden="true" />
+                            Active Tracking Deep Link
+                          </span>
+                        )}
+                      </div>
                       <p className="text-sm font-medium text-[#111814] mt-1">
                         {order.deliveryAddress}
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <div className="text-right">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="text-right mr-1">
                         <p className="text-base font-bold text-[#111814] tabular-nums">
                           {formatINR(order.total)}
                         </p>
@@ -358,14 +666,29 @@ export function AccountView({
                         </p>
                       </div>
                       {!isCancelled && (
-                        <button
-                          type="button"
-                          onClick={() => onCallCustomerOrder(order)}
-                          className="px-3 py-1.5 rounded-lg border border-[#BFE3CD] bg-[#EBF5EF] text-xs font-semibold text-[#0B3D24] hover:bg-[#DCF0E4] inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <PhoneCall className="w-3.5 h-3.5 text-[#115E38]" aria-hidden="true" />
-                          Order Call
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`share-tracking-btn-${order.id}`}
+                            onClick={() => void handleShareOrderTracking(order)}
+                            className="px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs font-semibold text-[#111814] hover:border-[#115E38] hover:text-[#115E38] hover:bg-[#F4FAF6] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            {isCopied ? (
+                              <Check className="w-3.5 h-3.5 text-[#115E38]" aria-hidden="true" />
+                            ) : (
+                              <Share2 className="w-3.5 h-3.5 text-[#115E38]" aria-hidden="true" />
+                            )}
+                            {isCopied ? 'Link Copied' : 'Share Tracking'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onCallCustomerOrder(order)}
+                            className="px-3 py-1.5 rounded-lg border border-[#BFE3CD] bg-[#EBF5EF] text-xs font-semibold text-[#0B3D24] hover:bg-[#DCF0E4] inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <PhoneCall className="w-3.5 h-3.5 text-[#115E38]" aria-hidden="true" />
+                            Order Call
+                          </button>
+                        </>
                       )}
                       {order.deliveryStatus === 'Placed' && (
                         <button
@@ -379,6 +702,78 @@ export function AccountView({
                     </div>
                   </div>
 
+                  {/* Generated Temporary Deep Link Panel */}
+                  {sharedInfo && (
+                    <div
+                      data-testid={`shared-tracking-panel-${order.id}`}
+                      className="rounded-xl border border-[#DCEEE3] bg-[#F4FAF6] p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-[#0B3D24] inline-flex items-center gap-1.5">
+                            <Link2 className="w-3.5 h-3.5 text-[#115E38]" aria-hidden="true" />
+                            {sharedInfo.statusLabel}
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-[#DCEEE3] text-[11px] font-medium text-[#115E38] tabular-nums">
+                            <Clock className="w-3 h-3" aria-hidden="true" />
+                            Expires in {formatRemainingLinkTime(sharedInfo.link.expiresAt)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Close shared tracking link for ${order.id}`}
+                          onClick={() =>
+                            setSharedLinksByOrder((prev) => {
+                              const next = { ...prev };
+                              delete next[order.id];
+                              return next;
+                            })
+                          }
+                          className="p-1 rounded-md text-[#526058] hover:text-[#111814] hover:bg-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          aria-label={`Temporary tracking deep link for order ${order.id}`}
+                          data-testid={`shared-tracking-url-${order.id}`}
+                          value={sharedInfo.link.url}
+                          onFocus={(e) => e.currentTarget.select()}
+                          className="flex-1 h-9 px-3 rounded-lg border border-[#DCEEE3] bg-white font-mono text-[11px] text-[#111814] focus:outline-none focus:border-[#115E38]"
+                        />
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`copy-tracking-url-${order.id}`}
+                            onClick={() =>
+                              void handleCopyGeneratedTrackingLink(order.id, sharedInfo.link.url)
+                            }
+                            className="h-9 px-3 rounded-lg bg-[#115E38] hover:bg-[#0B3D24] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {isCopied ? (
+                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            {isCopied ? 'Copied' : 'Copy Link'}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`preview-tracking-url-${order.id}`}
+                            onClick={() => onActivateTrackingLink(sharedInfo.link)}
+                            className="h-9 px-3 rounded-lg border border-[#BFE3CD] bg-white hover:bg-[#EBF5EF] text-[#0B3D24] text-xs font-semibold cursor-pointer"
+                          >
+                            Open Deep Link
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Delivery Tracker */}
                   {isCancelled ? (
                     <p className="text-sm font-medium text-red-700">
@@ -387,12 +782,31 @@ export function AccountView({
                   ) : (
                     <div className="space-y-4">
                       <div>
-                        <div className="flex items-center justify-between text-xs text-[#526058] mb-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#526058] mb-2">
                           <span className="font-semibold text-[#115E38] inline-flex items-center gap-1.5">
                             <Bike className="w-4 h-4" aria-hidden="true" />
                             Delivery Status: {order.deliveryStatus}
                           </span>
-                          <span>Express Doorstep Delivery</span>
+                          {order.deliveryStatus === 'Out for Delivery' ? (
+                            <button
+                              type="button"
+                              data-testid={`order-voice-announce-btn-${order.id}`}
+                              onClick={() => onAnnounceOrder(order)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#BFE3CD] bg-[#EBF5EF] hover:bg-[#DCF0E4] text-[#0B3D24] text-xs font-semibold transition-colors cursor-pointer"
+                            >
+                              <Volume2
+                                className={`w-3.5 h-3.5 text-[#115E38] ${
+                                  speakingOrderId === order.id ? 'animate-pulse' : ''
+                                }`}
+                                aria-hidden="true"
+                              />
+                              {speakingOrderId === order.id
+                                ? 'Speaking AI Update...'
+                                : 'Play AI Voice Update'}
+                            </button>
+                          ) : (
+                            <span>Express Doorstep Delivery</span>
+                          )}
                         </div>
                         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                           {TRACKING_STEPS.map((step, idx) => {

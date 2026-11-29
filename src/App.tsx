@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ConfirmationResult, onAuthStateChanged, User } from 'firebase/auth';
+import {
+  ConfirmationResult,
+  MultiFactorResolver,
+  onAuthStateChanged,
+  User,
+} from 'firebase/auth';
 import { AlertTriangle, CheckCircle2, ExternalLink, Mic, X } from 'lucide-react';
 import {
   ActivePage,
@@ -34,7 +39,13 @@ import {
   formatINR,
   VoiceActionOutcome,
 } from './utils/groceryEngine';
-import { AiVoiceName, saveAiVoicePreference } from './utils/aiVoicePlayer';
+import {
+  AiVoiceName,
+  loadSavedAiVoice,
+  saveAiVoicePreference,
+  speakWithAiVoice,
+  stopAiVoice,
+} from './utils/aiVoicePlayer';
 import {
   buildPaymentLinkInfo,
   createJarvisOrderPayload,
@@ -49,10 +60,14 @@ import {
 } from './utils/i18n';
 import {
   buildOrderStatusMap,
-  detectProcessingToOutForDelivery,
+  buildOutForDeliveryAnnouncement,
+  detectTransitionToOutForDelivery,
+  loadOutForDeliveryVoiceEnabled,
   markAllNotificationsAsRead,
   markNotificationAsRead,
   OrderStatusNotification,
+  saveOutForDeliveryVoiceEnabled,
+  shouldAutoAnnounceOutForDelivery,
 } from './utils/orderNotifications';
 import {
   createPurchaseEarnTransaction,
@@ -73,25 +88,39 @@ import {
   markVoiceOnboardingSeen,
   shouldShowVoiceOnboarding,
 } from './utils/voiceOnboarding';
+import {
+  GeneratedTrackingLink,
+  ParsedTrackingLink,
+  parseTemporaryTrackingLink,
+} from './utils/orderTrackingLink';
 import { auth } from './lib/firebase';
 import {
+  completeSmsMfaEnrollment,
   createOrderInFirestore,
   deleteProductFromFirestore,
   deleteUserAddress,
   ensureUserProfile,
+  extractMultiFactorResolver,
+  getEnrolledMfaFactors,
   isUserBootstrappedAdmin,
   linkGoogleToCurrentUser,
   markVoucherUsedInFirestore,
   recordLoyaltyTransactionInFirestore,
   redeemDostPointsInFirestore,
+  resendCurrentUserVerificationEmail,
+  resolveSmsMfaSignIn,
   saveProductToFirestore,
   saveUserAddress,
   saveUserSyncStateInFirestore,
   seedCatalogToFirestore,
+  sendSmsMfaChallengeCode,
+  signInWithEmailPassword,
   signInWithGoogle,
   signOutUser,
+  signUpWithEmailPassword,
   startLinkPhoneNumber,
   startPhoneOtpSignIn,
+  startSmsMfaEnrollment,
   subscribeCustomersAdmin,
   subscribeOrders,
   subscribeProducts,
@@ -102,6 +131,7 @@ import {
   subscribeUserWishlist,
   switchGoogleAccount,
   toggleWishlistInFirestore,
+  unenrollSmsMfaFactor,
   updateOrderStatusInFirestore,
   updateUserProfileRecord,
   verifyPhoneOtpConfirmation,
@@ -121,6 +151,12 @@ import { ShareAndSyncModal } from './components/ShareAndSyncModal';
 import { OrderPlacedCallModal } from './components/OrderPlacedCallModal';
 import { SmartFutureHubModal } from './components/SmartFutureHubModal';
 import { AiVoiceOnboardingTooltip } from './components/AiVoiceOnboardingTooltip';
+import { PhoneOtpLoginModal } from './components/PhoneOtpLoginModal';
+import { MfaChallengeModal } from './components/MfaChallengeModal';
+import {
+  ActiveDeliveryAnnouncement,
+  AiDeliveryAnnouncementBanner,
+} from './components/AiDeliveryAnnouncementBanner';
 
 const GMP_QUOTA_DOCS_URL =
   'https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors';
@@ -159,6 +195,9 @@ function VoiceDostApp() {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
+  const [phoneLoginModalOpen, setPhoneLoginModalOpen] = useState(false);
+  const [pendingMfaResolver, setPendingMfaResolver] = useState<MultiFactorResolver | null>(null);
+  const [mfaRefreshVersion, setMfaRefreshVersion] = useState(0);
 
   // Storefront Data State (hydrates synced local cart/preferences immediately and upgrades to Cloud Firestore on sign-in)
   const initialLocalSync = useMemo(() => loadLocalSyncSnapshot(), []);
@@ -206,8 +245,15 @@ function VoiceDostApp() {
   const [smartFutureTab, setSmartFutureTab] = useState<SmartFutureTab>('vision');
   const [activeCallOrder, setActiveCallOrder] = useState<Order | null>(null);
   const [activePaymentOrderId, setActivePaymentOrderId] = useState<string | null>(null);
+  const [trackedOrderLink, setTrackedOrderLink] = useState<ParsedTrackingLink | null>(null);
   const [toastMessage, setToastMessage] = useState('');
   const [notifications, setNotifications] = useState<OrderStatusNotification[]>([]);
+  const [voiceDeliveryAnnouncementsEnabled, setVoiceDeliveryAnnouncementsEnabled] =
+    useState<boolean>(() =>
+      loadOutForDeliveryVoiceEnabled(typeof window !== 'undefined' ? window.localStorage : null)
+    );
+  const [activeDeliveryAnnouncement, setActiveDeliveryAnnouncement] =
+    useState<ActiveDeliveryAnnouncement | null>(null);
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() =>
     shouldShowVoiceOnboarding(
       typeof window !== 'undefined' ? window.localStorage : null,
@@ -220,6 +266,8 @@ function VoiceDostApp() {
   const toastTimerRef = useRef<number | null>(null);
   const cartItemsRef = useRef<CartItem[]>(cartItems);
   const liveLocationRef = useRef<LiveLocation | null>(liveLocation);
+  const languageRef = useRef<LanguageCode>(language);
+  const voiceAnnouncementsEnabledRef = useRef<boolean>(voiceDeliveryAnnouncementsEnabled);
   const prevOrderStatusesRef = useRef<Record<string, DeliveryStatus>>(
     buildOrderStatusMap(DEMO_ORDERS)
   );
@@ -237,26 +285,13 @@ function VoiceDostApp() {
     liveLocationRef.current = liveLocation;
   }, [liveLocation]);
 
-  // Detect Processing -> Out for Delivery status transitions (both local & real-time Firestore)
   useEffect(() => {
-    const currentUid = firebaseUser?.uid ?? null;
-    if (prevAuthUidRef.current !== currentUid) {
-      prevAuthUidRef.current = currentUid;
-      prevOrderStatusesRef.current = buildOrderStatusMap(orders);
-      return;
-    }
+    languageRef.current = language;
+  }, [language]);
 
-    const newAlerts = detectProcessingToOutForDelivery(prevOrderStatusesRef.current, orders);
-    prevOrderStatusesRef.current = buildOrderStatusMap(orders);
-
-    if (newAlerts.length > 0) {
-      setNotifications((prev) => [...newAlerts, ...prev].slice(0, 20));
-    }
-  }, [orders, firebaseUser]);
-
-  const isCloudAdmin = Boolean(
-    firebaseUser && (isUserBootstrappedAdmin(firebaseUser) || userProfile?.role === 'admin')
-  );
+  useEffect(() => {
+    voiceAnnouncementsEnabledRef.current = voiceDeliveryAnnouncementsEnabled;
+  }, [voiceDeliveryAnnouncementsEnabled]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -266,17 +301,218 @@ function VoiceDostApp() {
     toastTimerRef.current = window.setTimeout(() => setToastMessage(''), 3400);
   }, []);
 
-  // Open payment link modal or deep-linked view (?view=voice|account|admin) automatically
+  const playDeliveryVoiceAnnouncement = useCallback(
+    (
+      input: {
+        orderId: string;
+        customerName?: string;
+        itemCount: number;
+        total: number;
+        deliveryAddress?: string;
+      },
+      isPreview = false
+    ) => {
+      const currentLang = languageRef.current;
+      const script = buildOutForDeliveryAnnouncement(input, currentLang);
+      setActiveDeliveryAnnouncement({
+        orderId: input.orderId,
+        text: script,
+        status: 'speaking',
+        isPreview,
+      });
+
+      void speakWithAiVoice(script, {
+        voiceName: loadSavedAiVoice(),
+        speechLang: getLanguageOption(currentLang).speechLang,
+        onEnd: () => {
+          setActiveDeliveryAnnouncement((curr) =>
+            curr && curr.orderId === input.orderId && curr.text === script
+              ? { ...curr, status: 'completed' }
+              : curr
+          );
+        },
+      });
+    },
+    []
+  );
+
+  const handleStopDeliveryAnnouncement = useCallback(() => {
+    stopAiVoice();
+    setActiveDeliveryAnnouncement((curr) => (curr ? { ...curr, status: 'completed' } : null));
+  }, []);
+
+  const handleDismissDeliveryAnnouncement = useCallback(() => {
+    stopAiVoice();
+    setActiveDeliveryAnnouncement(null);
+  }, []);
+
+  const handleToggleVoiceDeliveryAnnouncements = useCallback(
+    (enabled: boolean) => {
+      setVoiceDeliveryAnnouncementsEnabled(enabled);
+      voiceAnnouncementsEnabledRef.current = enabled;
+      saveOutForDeliveryVoiceEnabled(
+        typeof window !== 'undefined' ? window.localStorage : null,
+        enabled
+      );
+      if (!enabled) {
+        stopAiVoice();
+        setActiveDeliveryAnnouncement((curr) => (curr ? { ...curr, status: 'completed' } : null));
+        showToast('AI Out for Delivery voice alerts muted');
+      } else {
+        showToast('AI voice alerts enabled for Out for Delivery orders');
+      }
+    },
+    [showToast]
+  );
+
+  const handleAnnounceOrder = useCallback(
+    (order: Order) => {
+      const itemCount = order.items.reduce((sum, item) => sum + item.quantity, 0);
+      playDeliveryVoiceAnnouncement(
+        {
+          orderId: order.id,
+          customerName: order.customerName,
+          itemCount,
+          total: order.total,
+          deliveryAddress: order.deliveryAddress,
+        },
+        false
+      );
+    },
+    [playDeliveryVoiceAnnouncement]
+  );
+
+  const handlePlayNotificationAnnouncement = useCallback(
+    (notif: OrderStatusNotification) => {
+      const matched = orders.find((o) => o.id === notif.orderId);
+      if (matched) {
+        handleAnnounceOrder(matched);
+        return;
+      }
+      playDeliveryVoiceAnnouncement(
+        {
+          orderId: notif.orderId,
+          customerName: userProfile?.displayName,
+          itemCount: notif.itemCount,
+          total: notif.total,
+        },
+        false
+      );
+    },
+    [orders, handleAnnounceOrder, playDeliveryVoiceAnnouncement, userProfile?.displayName]
+  );
+
+  const handlePreviewVoiceAnnouncement = useCallback(() => {
+    const sampleOrder =
+      orders.find((o) => o.deliveryStatus === 'Out for Delivery') || orders[0] || null;
+    if (sampleOrder) {
+      const itemCount = sampleOrder.items.reduce((sum, item) => sum + item.quantity, 0);
+      playDeliveryVoiceAnnouncement(
+        {
+          orderId: sampleOrder.id,
+          customerName: sampleOrder.customerName,
+          itemCount,
+          total: sampleOrder.total,
+          deliveryAddress: sampleOrder.deliveryAddress,
+        },
+        true
+      );
+      return;
+    }
+    playDeliveryVoiceAnnouncement(
+      {
+        orderId: 'VD-2492',
+        customerName: userProfile?.displayName || 'Customer',
+        itemCount: 3,
+        total: 545,
+      },
+      true
+    );
+  }, [orders, playDeliveryVoiceAnnouncement, userProfile?.displayName]);
+
+  // Detect any pre-delivery -> Out for Delivery status transitions (both local & real-time Firestore)
+  useEffect(() => {
+    const currentUid = firebaseUser?.uid ?? null;
+    if (prevAuthUidRef.current !== currentUid) {
+      prevAuthUidRef.current = currentUid;
+      prevOrderStatusesRef.current = buildOrderStatusMap(orders);
+      return;
+    }
+
+    const newAlerts = detectTransitionToOutForDelivery(prevOrderStatusesRef.current, orders);
+    prevOrderStatusesRef.current = buildOrderStatusMap(orders);
+
+    if (newAlerts.length > 0) {
+      setNotifications((prev) => [...newAlerts, ...prev].slice(0, 20));
+
+      if (shouldAutoAnnounceOutForDelivery(voiceAnnouncementsEnabledRef.current, newAlerts.length)) {
+        const latestAlert = newAlerts[0];
+        const matchedOrder = orders.find((o) => o.id === latestAlert.orderId);
+        playDeliveryVoiceAnnouncement(
+          {
+            orderId: latestAlert.orderId,
+            customerName: matchedOrder?.customerName || userProfile?.displayName,
+            itemCount: latestAlert.itemCount,
+            total: latestAlert.total,
+            deliveryAddress: matchedOrder?.deliveryAddress,
+          },
+          false
+        );
+      }
+    }
+  }, [orders, firebaseUser, playDeliveryVoiceAnnouncement, userProfile?.displayName]);
+
+  const isCloudAdmin = Boolean(
+    firebaseUser && (isUserBootstrappedAdmin(firebaseUser) || userProfile?.role === 'admin')
+  );
+
+  // Open payment link modal, order tracking deep link, or deep-linked view (?view=voice|account|admin) automatically
   useEffect(() => {
     const parsed = parsePaymentLinkFromSearch(window.location.search);
     if (parsed?.orderId) {
       setActivePaymentOrderId(parsed.orderId);
+    }
+    const parsedTracking = parseTemporaryTrackingLink(window.location.search);
+    if (parsedTracking) {
+      setTrackedOrderLink(parsedTracking);
+      setActivePage('account');
+      return;
     }
     const initialView = parseInitialViewFromSearch(window.location.search);
     if (initialView === 'voice') {
       setVoiceOpen(true);
     } else if (initialView === 'account' || initialView === 'admin' || initialView === 'shop') {
       setActivePage(initialView);
+    }
+  }, []);
+
+  const handleActivateTrackingLink = useCallback((link: GeneratedTrackingLink) => {
+    try {
+      const targetUrl = new URL(link.url);
+      window.history.replaceState({}, '', `${targetUrl.pathname}${targetUrl.search}`);
+    } catch {
+      // Ignore history errors in restricted contexts
+    }
+    setTrackedOrderLink({
+      status: 'active',
+      orderId: link.orderId,
+      token: link.token,
+      expiresAt: link.expiresAt,
+    });
+    setActivePage('account');
+  }, []);
+
+  const handleDismissTrackedOrderLink = useCallback(() => {
+    setTrackedOrderLink(null);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('trackOrder');
+      url.searchParams.delete('exp');
+      url.searchParams.delete('tk');
+      const nextSearch = url.searchParams.toString();
+      window.history.replaceState({}, '', `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+    } catch {
+      // Ignore history errors
     }
   }, []);
 
@@ -565,6 +801,27 @@ function VoiceDostApp() {
     showToast(`Added ${product.name} to cart`);
   };
 
+  const handleAddComboToCart = (items: Product[], comboTitle: string) => {
+    if (items.length === 0) return;
+    setCartItems((prev) => {
+      let next = [...prev];
+      for (const product of items) {
+        const existing = next.find((i) => i.product.id === product.id);
+        if (existing) {
+          next = next.map((i) =>
+            i.product.id === product.id
+              ? { ...i, quantity: Math.min(product.stock, i.quantity + 1) }
+              : i
+          );
+        } else {
+          next.push({ product, quantity: 1 });
+        }
+      }
+      return next;
+    });
+    showToast(`Added ${comboTitle} (${items.length} items) to cart`);
+  };
+
   const handleUpdateCartQty = (productId: string, qty: number) => {
     if (qty <= 0) {
       setCartItems((prev) => prev.filter((i) => i.product.id !== productId));
@@ -599,6 +856,48 @@ function VoiceDostApp() {
       const profile = await ensureUserProfile(user);
       setUserProfile(profile);
       showToast('Signed in with Gmail account');
+    } catch (err) {
+      const resolver = extractMultiFactorResolver(err);
+      if (resolver) {
+        setPhoneLoginModalOpen(false);
+        setPendingMfaResolver(resolver);
+        showToast('Enter your 6-digit SMS 2-Step code to finish signing in');
+      }
+      throw err;
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignInEmailPassword = async (email: string, password: string) => {
+    setAuthLoading(true);
+    try {
+      const user = await signInWithEmailPassword(email, password);
+      setFirebaseUser(user);
+      const profile = await ensureUserProfile(user);
+      setUserProfile(profile);
+      showToast('Signed in with Email & Password');
+    } catch (err) {
+      const resolver = extractMultiFactorResolver(err);
+      if (resolver) {
+        setPhoneLoginModalOpen(false);
+        setPendingMfaResolver(resolver);
+        showToast('Enter your 6-digit SMS 2-Step code to finish signing in');
+      }
+      throw err;
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignUpEmailPassword = async (email: string, password: string) => {
+    setAuthLoading(true);
+    try {
+      const user = await signUpWithEmailPassword(email, password);
+      setFirebaseUser(user);
+      const profile = await ensureUserProfile(user);
+      setUserProfile(profile);
+      showToast('Account created! Verification email sent.');
     } finally {
       setAuthLoading(false);
     }
@@ -655,13 +954,83 @@ function VoiceDostApp() {
       const profile = await ensureUserProfile(user);
       setUserProfile(profile);
       showToast(`Switched account to ${profile.displayName}`);
+    } catch (err) {
+      const resolver = extractMultiFactorResolver(err);
+      if (resolver) {
+        setPendingMfaResolver(resolver);
+        showToast('Enter your 6-digit SMS 2-Step code to finish signing in');
+      }
+      throw err;
     } finally {
       setAuthLoading(false);
     }
   };
 
+  const handleStartSmsMfaEnroll = async (
+    phoneE164: string,
+    recaptchaContainerId: string
+  ): Promise<string> => {
+    return startSmsMfaEnrollment(phoneE164, recaptchaContainerId);
+  };
+
+  const handleCompleteSmsMfaEnroll = async (
+    verificationId: string,
+    otpCode: string,
+    displayName: string
+  ): Promise<void> => {
+    const updatedUser = await completeSmsMfaEnrollment(verificationId, otpCode, displayName);
+    setFirebaseUser(updatedUser);
+    setMfaRefreshVersion((v) => v + 1);
+    showToast('2-Step SMS Verification enabled on your account');
+  };
+
+  const handleUnenrollSmsMfaFactor = async (factorUid: string): Promise<void> => {
+    const updatedUser = await unenrollSmsMfaFactor(factorUid);
+    setFirebaseUser(updatedUser);
+    setMfaRefreshVersion((v) => v + 1);
+    showToast('Removed SMS 2-Step Verification phone');
+  };
+
+  const handleSendMfaChallengeCode = async (
+    resolver: MultiFactorResolver,
+    hintIndex: number,
+    recaptchaContainerId: string
+  ): Promise<string> => {
+    return sendSmsMfaChallengeCode(resolver, hintIndex, recaptchaContainerId);
+  };
+
+  const handleVerifyMfaChallengeCode = async (
+    resolver: MultiFactorResolver,
+    verificationId: string,
+    otpCode: string
+  ): Promise<void> => {
+    setAuthLoading(true);
+    try {
+      const user = await resolveSmsMfaSignIn(resolver, verificationId, otpCode);
+      setFirebaseUser(user);
+      const profile = await ensureUserProfile(user);
+      setUserProfile(profile);
+      setPendingMfaResolver(null);
+      setMfaRefreshVersion((v) => v + 1);
+      showToast('2-Step SMS Verification passed — signed in!');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleResendVerificationEmail = async (): Promise<void> => {
+    await resendCurrentUserVerificationEmail();
+    showToast('Verification email sent');
+  };
+
+  const enrolledMfaFactors = useMemo(
+    () => getEnrolledMfaFactors(firebaseUser),
+    [firebaseUser, mfaRefreshVersion]
+  );
+
   const handleSignOut = async () => {
     await signOutUser();
+    setPendingMfaResolver(null);
     showToast('Signed out');
   };
 
@@ -1288,6 +1657,14 @@ function VoiceDostApp() {
           setNotifications((prev) => markNotificationAsRead(prev, id));
           setActivePage('account');
         }}
+        voiceDeliveryAnnouncementsEnabled={voiceDeliveryAnnouncementsEnabled}
+        onToggleVoiceDeliveryAnnouncements={handleToggleVoiceDeliveryAnnouncements}
+        onPlayNotificationAnnouncement={handlePlayNotificationAnnouncement}
+        speakingOrderId={
+          activeDeliveryAnnouncement?.status === 'speaking'
+            ? activeDeliveryAnnouncement.orderId
+            : null
+        }
       />
 
       <main className="flex-1">
@@ -1306,13 +1683,21 @@ function VoiceDostApp() {
             cartItems={cartItems}
             wishlistIds={wishlistIds}
             onAddToCart={handleAddToCart}
+            onAddComboToCart={handleAddComboToCart}
             onUpdateCartQty={handleUpdateCartQty}
             onToggleWishlist={(id) => void handleToggleWishlist(id)}
             onSelectProduct={setSelectedProduct}
             onOpenVoice={handleOpenVoice}
             onOpenChat={() => setChatOpen(true)}
+            onOpenCart={() => setCartOpen(true)}
             userProfile={userProfile}
-            onAuthAction={() => setActivePage('account')}
+            onAuthAction={() => {
+              if (userProfile) {
+                setActivePage('account');
+              } else {
+                setPhoneLoginModalOpen(true);
+              }
+            }}
             catalogRef={catalogRef}
             language={language}
             liveLocation={liveLocation}
@@ -1330,19 +1715,32 @@ function VoiceDostApp() {
               firebaseUser?.providerData?.map((p) => p.providerId).filter(Boolean) || []
             }
             verifiedPhoneNumber={firebaseUser?.phoneNumber}
+            emailVerified={Boolean(firebaseUser?.emailVerified)}
+            enrolledMfaFactors={enrolledMfaFactors}
             authLoading={authLoading}
             onSignInGoogle={handleSignInGoogle}
+            onOpenPhoneOtpModal={() => setPhoneLoginModalOpen(true)}
             onSwitchGoogleAccount={handleSwitchGoogleAccount}
+            onSignInEmailPassword={handleSignInEmailPassword}
+            onSignUpEmailPassword={handleSignUpEmailPassword}
             onStartPhoneOtp={handleStartPhoneOtp}
             onConfirmPhoneOtp={handleConfirmPhoneOtp}
             onStartLinkPhone={handleStartLinkPhone}
             onLinkGoogle={handleLinkGoogle}
+            onStartSmsMfaEnroll={handleStartSmsMfaEnroll}
+            onCompleteSmsMfaEnroll={handleCompleteSmsMfaEnroll}
+            onUnenrollSmsMfaFactor={handleUnenrollSmsMfaFactor}
+            onResendVerificationEmail={handleResendVerificationEmail}
             onSignOut={handleSignOut}
             onUpdateProfile={handleUpdateProfile}
             addresses={addresses}
             onSaveAddress={handleSaveAddress}
             onDeleteAddress={handleDeleteAddress}
             orders={orders}
+            trackedOrderLink={trackedOrderLink}
+            onActivateTrackingLink={handleActivateTrackingLink}
+            onDismissTrackedOrderLink={handleDismissTrackedOrderLink}
+            onShareTrackingFeedback={showToast}
             onCancelOrder={handleCancelOrder}
             onCallCustomerOrder={(order) => setActiveCallOrder(order)}
             wishlistIds={wishlistIds}
@@ -1354,6 +1752,15 @@ function VoiceDostApp() {
             onRedeemReward={handleRedeemLoyaltyReward}
             onOpenShareAndSync={() => setShareSyncOpen(true)}
             onGoShop={() => setActivePage('shop')}
+            voiceDeliveryAnnouncementsEnabled={voiceDeliveryAnnouncementsEnabled}
+            onToggleVoiceDeliveryAnnouncements={handleToggleVoiceDeliveryAnnouncements}
+            onPreviewVoiceAnnouncement={handlePreviewVoiceAnnouncement}
+            onAnnounceOrder={handleAnnounceOrder}
+            speakingOrderId={
+              activeDeliveryAnnouncement?.status === 'speaking'
+                ? activeDeliveryAnnouncement.orderId
+                : null
+            }
           />
         )}
 
@@ -1418,6 +1825,51 @@ function VoiceDostApp() {
             </button>
           </>
         )}
+
+      {/* Optional AI Voice Delivery Announcement Banner */}
+      <AiDeliveryAnnouncementBanner
+        announcement={activeDeliveryAnnouncement}
+        autoVoiceEnabled={voiceDeliveryAnnouncementsEnabled}
+        onReplay={() => {
+          if (!activeDeliveryAnnouncement) return;
+          const matched = orders.find((o) => o.id === activeDeliveryAnnouncement.orderId);
+          if (matched) {
+            playDeliveryVoiceAnnouncement(
+              {
+                orderId: matched.id,
+                customerName: matched.customerName,
+                itemCount: matched.items.reduce((sum, item) => sum + item.quantity, 0),
+                total: matched.total,
+                deliveryAddress: matched.deliveryAddress,
+              },
+              Boolean(activeDeliveryAnnouncement.isPreview)
+            );
+          } else {
+            const currentLang = languageRef.current;
+            const replayText = activeDeliveryAnnouncement.text;
+            const replayOrderId = activeDeliveryAnnouncement.orderId;
+            setActiveDeliveryAnnouncement((curr) => (curr ? { ...curr, status: 'speaking' } : null));
+            void speakWithAiVoice(replayText, {
+              voiceName: loadSavedAiVoice(),
+              speechLang: getLanguageOption(currentLang).speechLang,
+              onEnd: () => {
+                setActiveDeliveryAnnouncement((curr) =>
+                  curr && curr.orderId === replayOrderId ? { ...curr, status: 'completed' } : curr
+                );
+              },
+            });
+          }
+        }}
+        onStop={handleStopDeliveryAnnouncement}
+        onDismiss={handleDismissDeliveryAnnouncement}
+        onTrackOrder={(orderId) => {
+          setNotifications((prev) =>
+            prev.map((n) => (n.orderId === orderId ? { ...n, read: true } : n))
+          );
+          setActivePage('account');
+        }}
+        onDisableAutoVoice={() => handleToggleVoiceDeliveryAnnouncements(false)}
+      />
 
       {/* Subtle Toast Confirmation */}
       {toastMessage && (
@@ -1565,6 +2017,24 @@ function VoiceDostApp() {
         onAddToCart={handleAddToCart}
         onAutoPlaceOrder={handleJarvisAutoPlaceOrder}
         onOpenPaymentModal={(orderId) => setActivePaymentOrderId(orderId)}
+      />
+
+      <PhoneOtpLoginModal
+        open={phoneLoginModalOpen}
+        onClose={() => setPhoneLoginModalOpen(false)}
+        authLoading={authLoading}
+        onStartPhoneOtp={handleStartPhoneOtp}
+        onConfirmPhoneOtp={handleConfirmPhoneOtp}
+        onSignInGoogle={handleSignInGoogle}
+        onSignInEmailPassword={handleSignInEmailPassword}
+        onSignUpEmailPassword={handleSignUpEmailPassword}
+      />
+
+      <MfaChallengeModal
+        resolver={pendingMfaResolver}
+        onClose={() => setPendingMfaResolver(null)}
+        onSendMfaCode={handleSendMfaChallengeCode}
+        onVerifyMfaCode={handleVerifyMfaChallengeCode}
       />
     </div>
   );
