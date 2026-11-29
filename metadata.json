@@ -1,0 +1,6 @@
+{
+  "name": "VOICE DOST",
+  "description": "AI-powered online grocery shopping platform — Shop Smart With AI. Your Groceries. Your Voice. Your AI.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
